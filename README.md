@@ -199,7 +199,7 @@ Each worker starts with the resolved profile on its command line:
 pi --mode rpc --no-session --model provider/model --thinking medium --tools ...
 ```
 
-The same model and thinking level are used for investigation and the worker's synthesis pass. For blocking calls, usage from both passes, nested worker tools, and worker compaction is aggregated into the `delegate_tasks` tool result. Pi includes it in the parent session footer, `/session`, and RPC session totals.
+The same model and thinking level are used for investigation and the worker's synthesis pass. If either pass fails (for example, because the provider rejects the request at its usage limit), the result reports `error`, identifies the failed pass, and includes available findings. The worker skips synthesis if investigation fails. For blocking calls, usage from both passes, nested worker tools, and worker compaction is aggregated into the `delegate_tasks` tool result. Pi includes it in the parent session footer, `/session`, and RPC session totals.
 
 ### Consult an advisor
 

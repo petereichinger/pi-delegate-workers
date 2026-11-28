@@ -40,7 +40,7 @@ test("real RPC stream handles two prompts, malformed records, usage, and text li
   }
 });
 
-test("real RPC synthesis failure returns investigation fallback", { timeout: 5000 }, async () => {
+test("real RPC synthesis transport failure reports the error and investigation fallback", { timeout: 5000 }, async () => {
   const ctx = {
     cwd: process.cwd(),
     ui: { theme: { fg: (_color: string, text: string) => text }, setWidget: () => undefined },
@@ -64,10 +64,81 @@ test("real RPC synthesis failure returns investigation fallback", { timeout: 500
     },
   );
 
-  assert.equal(result.ok, true);
-  assert.equal(result.output, `first:\u2028${"x".repeat(50)}`);
+  assert.equal(result.ok, false);
+  assert.match(result.output, /Synthesis failed: prompt rejected/);
+  assert.ok(result.output.includes(`first:\u2028${"x".repeat(50)}`));
   assert.equal(result.usage.totalTokens, 10);
 });
+
+for (const phase of ["investigation", "synthesis"] as const) {
+  for (const errorEvent of ["message-end", "agent-end"] as const) {
+    test(`real RPC ${phase} error reported by ${errorEvent} preserves partial output and fails the task`, { timeout: 5000 }, async () => {
+      const ctx = {
+        cwd: process.cwd(),
+        ui: { theme: { fg: (_color: string, text: string) => text }, setWidget: () => undefined },
+      } as any;
+      let prompts = 0;
+      const result = await runTask(
+        ctx,
+        new Map(),
+        { task: "investigate", profile: "balanced", modelSetSource: "none" },
+        "w1",
+        {
+          uiDialogQueue: createRpcUiDialogQueue(),
+          reportInputStatus: () => undefined,
+          createWorker: (options) => {
+            const worker = createRpcWorker({
+              ...options,
+              spawnWorker: (_bin, args, spawnOptions) => spawn(
+                process.execPath,
+                [fixture, `${phase}-error-${errorEvent}`, ...args],
+                spawnOptions,
+              ),
+            });
+            return {
+              ...worker,
+              prompt: (...args) => {
+                prompts++;
+                return worker.prompt(...args);
+              },
+            };
+          },
+        },
+      );
+
+      assert.equal(prompts, phase === "investigation" ? 1 : 2);
+      assert.equal(result.ok, false);
+      assert.equal(result.cancelled, false);
+      assert.equal(result.timedOut, false);
+      assert.match(result.output, /provider quota exceeded/);
+      assert.match(result.output, phase === "investigation" ? /partial investigation findings/ : /partial summary findings/);
+      assert.equal(result.rawOutput, phase === "investigation"
+        ? "partial investigation findings"
+        : `first:\u2028${"x".repeat(50)}`);
+      assert.equal(result.usage.totalTokens, phase === "investigation" ? 10 : 15);
+    });
+  }
+}
+
+for (const scenario of ["retry", "output-limit"] as const) {
+  test(`RPC prompt handles ${scenario} at settlement`, { timeout: 5000 }, async () => {
+    const worker = createRpcWorker({
+      cwd: process.cwd(),
+      tools: ["read"],
+      spawnWorker: (_bin, args, spawnOptions) => spawn(process.execPath, [fixture, scenario, ...args], spawnOptions),
+    });
+    try {
+      const prompt = worker.prompt("investigate", { signal: AbortSignal.timeout(3000) });
+      if (scenario === "retry") {
+        assert.deepEqual(await prompt, { text: "recovered", truncated: false });
+      } else {
+        await assert.rejects(prompt, /Worker model reached its output limit/);
+      }
+    } finally {
+      worker.dispose();
+    }
+  });
+}
 
 test("nested worker widget updates stay under their parent and clear on completion", { timeout: 5000 }, async () => {
   const widgets: Array<string[] | undefined> = [];

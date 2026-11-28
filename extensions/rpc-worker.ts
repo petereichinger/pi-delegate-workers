@@ -28,11 +28,22 @@ function stderrDetail(buffer: StderrBuffer): string {
   return `${buffer.truncated ? "[earlier stderr truncated]\n" : ""}${buffer.text.trim()}`;
 }
 
+type PromptOutput = { text: string; truncated?: boolean };
+
+export class RpcPromptError extends Error {
+  readonly output: PromptOutput;
+
+  constructor(message: string, output: PromptOutput) {
+    super(message);
+    this.output = output;
+  }
+}
+
 export type RpcWorker = {
   prompt(
     message: string,
     options?: { onEvent?: (event: RpcEvent) => void; signal?: AbortSignal; maxTextChars?: number }
-  ): Promise<{ text: string; truncated?: boolean }>;
+  ): Promise<PromptOutput>;
   getUsage(): Usage;
   abort(): void;
   dispose(): void;
@@ -110,6 +121,7 @@ type ActivePrompt = {
   text: string;
   truncated: boolean;
   maxTextChars: number;
+  assistantFailure?: string;
   onEvent?: (event: RpcEvent) => void;
   resolve: (value: { text: string; truncated: boolean }) => void;
   reject: (error: Error) => void;
@@ -456,6 +468,14 @@ export function createRpcWorker(options: {
     }
   };
 
+  function rejectActivePrompt(message: string) {
+    if (!activePrompt) return;
+    const { text, truncated, reject, cleanup } = activePrompt;
+    cleanup();
+    activePrompt = undefined;
+    reject(new RpcPromptError(message, { text, truncated }));
+  }
+
   parseJsonl(proc, (event) => {
     const eventUsage = getRpcEventUsage(event);
     if (eventUsage) usage = addUsage(usage, eventUsage);
@@ -496,32 +516,42 @@ export function createRpcWorker(options: {
       return;
     }
 
+    let assistant = event.type === "message_end" && event.message?.role === "assistant" ? event.message : undefined;
+    if (event.type === "agent_end" && Array.isArray(event.messages)) {
+      for (let i = event.messages.length - 1; i >= 0; i--) {
+        if (event.messages[i]?.role !== "assistant") continue;
+        assistant = event.messages[i];
+        break;
+      }
+    }
+    if (assistant?.stopReason) {
+      const { stopReason, errorMessage } = assistant;
+      // A successful retry replaces the previous assistant failure before the run settles.
+      activePrompt.assistantFailure = stopReason === "error" ? errorMessage || "Worker model request failed"
+        : stopReason === "aborted" ? errorMessage || "Worker model request aborted"
+        : stopReason === "length" ? "Worker model reached its output limit"
+        : undefined;
+    }
+
     if (event.type === "response" && event.id === activePrompt.id && event.success === false) {
-      const message = event.error || stderrDetail(stderr) || "Worker prompt failed";
-      const reject = activePrompt.reject;
-      activePrompt.cleanup();
-      activePrompt = undefined;
-      reject(new Error(message));
+      rejectActivePrompt(event.error || stderrDetail(stderr) || "Worker prompt failed");
       return;
     }
 
     if (event.type === "agent_settled") {
-      const resolve = activePrompt.resolve;
-      const { text, truncated } = activePrompt;
-      activePrompt.cleanup();
+      const { assistantFailure, text, truncated, resolve, cleanup } = activePrompt;
+      if (assistantFailure || event.aborted) {
+        rejectActivePrompt(assistantFailure || "Worker run aborted");
+        return;
+      }
+      cleanup();
       activePrompt = undefined;
       resolve({ text, truncated });
     }
   }, () => {
-    const error = new Error(`Worker RPC record exceeds ${MAX_RPC_RECORD_BYTES} bytes`);
     disposed = true;
     dialogController.abort();
-    if (activePrompt) {
-      const reject = activePrompt.reject;
-      activePrompt.cleanup();
-      activePrompt = undefined;
-      reject(error);
-    }
+    rejectActivePrompt(`Worker RPC record exceeds ${MAX_RPC_RECORD_BYTES} bytes`);
     try {
       proc.stdin.end();
     } catch {
@@ -537,23 +567,13 @@ export function createRpcWorker(options: {
   proc.on("error", (error) => {
     disposed = true;
     dialogController.abort();
-    if (!activePrompt) return;
-    const reject = activePrompt.reject;
-    activePrompt.cleanup();
-    activePrompt = undefined;
-    reject(error instanceof Error ? error : new Error(String(error)));
+    rejectActivePrompt(error.message);
   });
 
   proc.on("exit", (code, signal) => {
     disposed = true;
     dialogController.abort();
-    if (!activePrompt) return;
-
-    const reject = activePrompt.reject;
-    activePrompt.cleanup();
-    activePrompt = undefined;
-    const detail = stderrDetail(stderr) || `worker exited with code=${code} signal=${signal}`;
-    reject(new Error(detail));
+    rejectActivePrompt(stderrDetail(stderr) || `worker exited with code=${code} signal=${signal}`);
   });
 
   function send(command: unknown) {
@@ -596,10 +616,7 @@ export function createRpcWorker(options: {
 
           if (!activePrompt || activePrompt.id !== id) return;
           awaitingAbortedSettle = id;
-          const localReject = activePrompt.reject;
-          activePrompt.cleanup();
-          activePrompt = undefined;
-          localReject(new Error("Worker prompt aborted"));
+          rejectActivePrompt("Worker prompt aborted");
         };
 
         if (options.signal) {
@@ -624,9 +641,7 @@ export function createRpcWorker(options: {
         try {
           send({ id, type: "prompt", message });
         } catch (error) {
-          activePrompt.cleanup();
-          activePrompt = undefined;
-          reject(error instanceof Error ? error : new Error(String(error)));
+          rejectActivePrompt(error instanceof Error ? error.message : String(error));
         }
       });
     },

@@ -15,7 +15,7 @@ function send(record) {
   process.stdout.write(`${JSON.stringify(record)}\n`);
 }
 
-async function finish(text) {
+async function finish(text, failure) {
   send({ type: "agent_start" });
   const line = Buffer.from(JSON.stringify({
     type: "message_update",
@@ -26,9 +26,19 @@ async function finish(text) {
   process.stdout.write(line.subarray(0, splitAt));
   await new Promise((resolve) => setTimeout(resolve, 10));
   process.stdout.write(line.subarray(splitAt));
-  send({ type: "message_end", message: { role: "assistant", usage } });
+  const message = {
+    role: "assistant",
+    content: [{ type: "text", text }],
+    usage,
+    stopReason: failure?.stopReason ?? "stop",
+    errorMessage: failure?.message,
+  };
+  send({
+    type: "message_end",
+    message: failure?.atAgentEnd ? { role: "assistant", content: [{ type: "text", text }], usage } : message,
+  });
   if (prompts === 1) send({ type: "compaction_end", result: { usage } });
-  send({ type: "agent_end", messages: [] });
+  send({ type: "agent_end", messages: failure?.atAgentEnd ? [message] : [] });
   send({ type: "agent_settled" });
 }
 
@@ -67,6 +77,28 @@ function receive(record) {
   }
   if (scenario === "dialog") {
     send({ type: "extension_ui_request", id: "approval", method: "confirm", title: "Approve", message: "Continue?" });
+    return;
+  }
+  const failurePhase = scenario.startsWith("investigation-error-") ? 1
+    : scenario.startsWith("synthesis-error-") ? 2 : undefined;
+  if (failurePhase === prompts) {
+    finish(prompts === 1 ? "partial investigation findings" : "partial summary findings", {
+      stopReason: "error",
+      message: "provider quota exceeded",
+      atAgentEnd: scenario.endsWith("agent-end"),
+    });
+    return;
+  }
+  if (scenario === "retry") {
+    const message = { role: "assistant", stopReason: "error", errorMessage: "temporary provider error", usage };
+    send({ type: "agent_start" });
+    send({ type: "message_end", message });
+    send({ type: "agent_end", messages: [message], willRetry: true });
+    finish("recovered");
+    return;
+  }
+  if (scenario === "output-limit") {
+    finish("incomplete", { stopReason: "length" });
     return;
   }
   if (scenario === "widget") {

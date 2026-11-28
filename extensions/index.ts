@@ -31,6 +31,7 @@ import {
 } from "./config.ts";
 import {
   createRpcWorker,
+  RpcPromptError,
   MAX_INVESTIGATION_TEXT_CHARS,
   MAX_SYNTHESIS_TEXT_CHARS,
   sumUsage,
@@ -334,6 +335,13 @@ function truncateFallback(text: string, maxChars = 2000): string {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return trimmed;
   return `${trimmed.slice(0, maxChars)}\n\n[truncated before returning to parent agent]`;
+}
+
+function investigationFallback(output: { text: string; truncated?: boolean }): string {
+  const text = truncateFallback(output.text);
+  return output.truncated
+    ? `${text}\n\n[investigation text capture truncated; worker context unchanged]`.trim()
+    : text;
 }
 
 function configuredValue(value: string | null | undefined): string {
@@ -640,12 +648,6 @@ export async function runTask(
       if (state.latestMessage === "Thinking about the next step") state.latestMessage = "";
       state.latestMessage = appendWorkerActivity(state.latestMessage, event.assistantMessageEvent.delta);
       if (state.latestMessage !== previousMessage) updateWidget(true);
-      return;
-    }
-
-    if (event.type === "agent_end") {
-      state.status = "done";
-      updateWidget();
     }
   };
 
@@ -661,8 +663,9 @@ export async function runTask(
     thinkingLevel: task.thinkingLevel,
   };
 
+  let investigation: { text: string; truncated?: boolean } | undefined;
   try {
-    const investigation = await worker.prompt(
+    investigation = await worker.prompt(
       buildWorkerPrompt(task.task, options.sharedContext),
       {
         onEvent,
@@ -676,54 +679,39 @@ export async function runTask(
     state.latestMessage = "Synthesizing findings";
     updateWidget();
 
-    let summaryText = truncateFallback(investigation.text);
-    if (investigation.truncated) {
-      summaryText += "\n\n[investigation text capture truncated; worker context unchanged]";
-    }
-    try {
-      const summary = await worker.prompt(buildSummaryPrompt(task.task), {
-        signal,
-        maxTextChars: MAX_SYNTHESIS_TEXT_CHARS,
-        onEvent: (event: RpcEvent) => {
-          if (handleToolEvent(event, "Synthesizing findings")) return;
-          if (event.type === "message_start" && event.message?.role === "assistant") {
-            state.latestMessage = "Synthesizing findings";
-            updateWidget();
-            return;
-          }
+    const summary = await worker.prompt(buildSummaryPrompt(task.task), {
+      signal,
+      maxTextChars: MAX_SYNTHESIS_TEXT_CHARS,
+      onEvent: (event: RpcEvent) => {
+        if (handleToolEvent(event, "Synthesizing findings")) return;
+        if (event.type === "message_start" && event.message?.role === "assistant") {
+          state.latestMessage = "Synthesizing findings";
+          updateWidget();
+          return;
+        }
 
-          if (event.type === "agent_start") {
-            state.status = "synthesizing";
-            state.latestMessage = "Synthesizing findings";
-            updateWidget();
-            return;
-          }
+        if (event.type === "agent_start") {
+          state.status = "synthesizing";
+          state.latestMessage = "Synthesizing findings";
+          updateWidget();
+          return;
+        }
 
-          if (
-            event.type === "message_update" &&
-            event.assistantMessageEvent?.type === "text_delta"
-          ) {
-            const previousMessage = state.latestMessage;
-            if (state.latestMessage === "Synthesizing findings") state.latestMessage = "";
-            state.latestMessage = appendWorkerActivity(state.latestMessage, event.assistantMessageEvent.delta);
-            if (state.latestMessage !== previousMessage) updateWidget(true);
-            return;
-          }
+        if (
+          event.type === "message_update" &&
+          event.assistantMessageEvent?.type === "text_delta"
+        ) {
+          const previousMessage = state.latestMessage;
+          if (state.latestMessage === "Synthesizing findings") state.latestMessage = "";
+          state.latestMessage = appendWorkerActivity(state.latestMessage, event.assistantMessageEvent.delta);
+          if (state.latestMessage !== previousMessage) updateWidget(true);
+        }
+      },
+    });
 
-          if (event.type === "agent_end") {
-            state.status = "done";
-            updateWidget();
-          }
-        },
-      });
-
-      if (summary.text.trim()) {
-        summaryText = summary.text.trim();
-        if (summary.truncated) summaryText += "\n\n[synthesis text truncated before returning to parent agent]";
-      }
-    } catch (error) {
-      if (signal.aborted) throw error;
-    }
+    let summaryText = summary.text.trim();
+    if (!summaryText) summaryText = investigationFallback(investigation);
+    else if (summary.truncated) summaryText += "\n\n[synthesis text truncated before returning to parent agent]";
 
     state.latestMessage = "Done";
     state.status = "done";
@@ -748,6 +736,15 @@ export async function runTask(
       : cancelled
         ? `Worker ${id} was cancelled.`
         : error instanceof Error ? error.message : String(error);
+    const partial = error instanceof RpcPromptError ? error.output : undefined;
+    const investigationOutput = investigation ?? partial;
+    const findings = investigationOutput ? investigationFallback(investigationOutput) : "";
+    const partialSummary = investigation && partial ? truncateFallback(partial.text) : "";
+    const output = [
+      timedOut || cancelled ? message : `${investigation ? "Synthesis" : "Investigation"} failed: ${message}`,
+      ...(findings ? [`${investigation ? "Investigation output" : "Partial investigation output"}:\n${findings}`] : []),
+      ...(partialSummary ? [`Partial synthesis output:\n${partialSummary}${partial?.truncated ? "\n\n[synthesis text capture truncated]" : ""}`] : []),
+    ].join("\n\n");
     state.status = timedOut ? "timed out" : cancelled ? "cancelled" : "error";
     state.latestMessage = timedOut ? "Timed out" : cancelled ? "Cancelled" : `Error: ${message}`;
     updateWidget();
@@ -757,9 +754,9 @@ export async function runTask(
       ok: false,
       cancelled,
       timedOut,
-      output: message,
-      rawOutput: message,
-      summaryOutput: message,
+      output,
+      rawOutput: investigationOutput?.text ?? "",
+      summaryOutput: output,
       durationMs: Date.now() - startedAt,
       usage: worker.getUsage(),
     };
