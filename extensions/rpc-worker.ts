@@ -334,6 +334,7 @@ export function createRpcWorker(options: {
   uiPrefix?: string;
   onDelegateWidget?: (lines?: string[]) => void;
   uiDialogQueue?: RpcUiDialogQueue;
+  dialogsOnly?: boolean;
   reportInputStatus?: (active: boolean, label?: string) => void;
   spawnWorker?: (
     bin: string,
@@ -389,6 +390,7 @@ export function createRpcWorker(options: {
 
   const handleUiRequest = async (event: any, receivedAt: number) => {
     const isDialog = dialogMethods.has(event.method);
+    if (!isDialog && options.dialogsOnly) return;
     const ui = options.ui;
     if (!event.id || !ui || disposed) {
       if (event.id && isDialog) {

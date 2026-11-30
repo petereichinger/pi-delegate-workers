@@ -166,14 +166,18 @@ test("nested worker widget updates stay under their parent and clear on completi
   assert.equal(widgets.at(-1), undefined);
 });
 
-test("background agents decline RPC approval requests without touching the parent UI", { timeout: 5000 }, async () => {
-  let confirmations = 0;
+test("background agents forward dialogs through the shared queue without changing the parent editor", { timeout: 5000 }, async () => {
+  const queue = createRpcUiDialogQueue();
+  const confirmations: Array<[string, string]> = [];
+  const editorChanges: string[] = [];
+  const statuses: boolean[] = [];
   const ctx = {
     cwd: process.cwd(),
     ui: {
       theme: { fg: (_color: string, text: string) => text },
       setWidget: () => undefined,
-      confirm: async () => { confirmations++; return true; },
+      setEditorText: (text: string) => { editorChanges.push(text); },
+      confirm: async (title: string, message: string) => { confirmations.push([title, message]); return true; },
     },
   } as any;
   const result = await runTask(
@@ -181,21 +185,25 @@ test("background agents decline RPC approval requests without touching the paren
     { task: "requires approval", profile: "balanced", modelSetSource: "none" }, "w1",
     {
       background: true,
-      uiDialogQueue: createRpcUiDialogQueue(),
-      reportInputStatus: () => assert.fail("Unexpected parent dialog"),
+      uiDialogQueue: queue,
+      reportInputStatus: (active) => { statuses.push(active); },
       createWorker: (options) => {
+        assert.equal(options.uiDialogQueue, queue);
         assert.equal(options.maxDepth, 1);
         assert.equal(options.tools.includes("delegate_tasks"), false);
         assert.equal(options.enforceTools, true);
         return createRpcWorker({
           ...options,
-          spawnWorker: (_bin, args, spawnOptions) => spawn(process.execPath, [fixture, "dialog", ...args], spawnOptions),
+          spawnWorker: (_bin, args, spawnOptions) => spawn(process.execPath, [fixture, "background-dialog", ...args], spawnOptions),
         });
       },
     },
   );
-  assert.equal(result.output, "declined");
-  assert.equal(confirmations, 0);
+  assert.equal(result.ok, true);
+  assert.equal(result.output, "confirmed");
+  assert.deepEqual(confirmations, [["[w1] Approve", "Continue?"], ["[w1] Approve", "Continue?"]]);
+  assert.deepEqual(statuses, [true, false, true, false]);
+  assert.deepEqual(editorChanges, []);
 });
 
 test("RPC prompt rejection reports the matching command error", { timeout: 5000 }, async () => {

@@ -75,7 +75,10 @@ function receive(record) {
     process.stdout.write("x".repeat(16 * 1024 * 1024 + 1));
     return;
   }
-  if (scenario === "dialog") {
+  if (scenario === "background-dialog") {
+    send({ type: "extension_ui_request", id: "editor-text", method: "set_editor_text", text: "worker text" });
+  }
+  if (scenario === "dialog" || scenario === "background-dialog") {
     send({ type: "extension_ui_request", id: "approval", method: "confirm", title: "Approve", message: "Continue?" });
     return;
   }

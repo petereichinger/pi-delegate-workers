@@ -165,7 +165,7 @@ The agent calls `delegate_tasks` with structured agent tasks, direct commands, o
 - Commands default to Bash. Use `"shell": "powershell"` on Windows if that tool is available. The tool guard checks each command before the batch is queued. A required approval can pause submission, but not the background run.
 - Commands use the local shell backend, with bounded combined stdout/stderr and an exit code. Agent jobs and command jobs share the same concurrency limits. A command job does not use a worker profile or `sharedContext`.
 - Background jobs survive cancellation of the parent turn. Switching sessions, reloading, or exiting cancels them. Each job posts a status notification immediately. Its result enters the originating session when Pi can append it without interrupting an active turn. Completion does not start a new model turn. Background agent usage is recorded with its result, not added to Pi’s built-in usage totals.
-- Background agents cannot open parent dialogs or delegate further. Nested calls support blocking agent tasks only.
+- Background agents can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue with blocking worker dialogs. Other worker UI requests are not forwarded in background mode. Background agents cannot delegate further.
 - In Pi’s terminal UI, finished Bash and PowerShell jobs show one line each with status, exit code, duration, and an output preview. Agent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
 
 A blocking agent-only batch can use the existing form:
