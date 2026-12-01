@@ -294,6 +294,105 @@ test("an aborted prompt cannot be followed until the old run settles", { timeout
   }
 });
 
+for (const scenario of ["interrupt-settle-last", "interrupt-settle-first"] as const) {
+  test(`RPC interruption waits for settlement and the latest abort acknowledgement: ${scenario}`, { timeout: 5000 }, async () => {
+    let firstAck!: () => void;
+    let secondStage!: () => void;
+    const firstAcknowledged = new Promise<void>((resolve) => { firstAck = resolve; });
+    const secondReached = new Promise<void>((resolve) => { secondStage = resolve; });
+    const worker = fakeWorker(scenario, {
+      ui: { notify: (message: string) => {
+        if (message.endsWith("first abort acknowledged")) firstAck();
+        if (message.endsWith("second abort acknowledged") || message.endsWith("settled before abort acknowledgement")) secondStage();
+      } },
+    });
+    try {
+      const prompt = worker.prompt("first");
+      const rejected = assert.rejects(prompt, (error: any) => {
+        assert.equal(error.name, "RpcPromptInterruptedError");
+        assert.deepEqual(error.output, { text: "partial findings", truncated: false });
+        return true;
+      });
+      let finished = false;
+      const interrupted = worker.interrupt();
+      void interrupted.then(() => { finished = true; }, () => { finished = true; });
+      await firstAcknowledged;
+      assert.equal(finished, false);
+      await assert.rejects(worker.prompt("too early"), /interruption is in progress/);
+      await secondReached;
+      assert.equal(finished, false);
+      assert.deepEqual(await interrupted, { text: "partial findings", truncated: false });
+      await rejected;
+      assert.deepEqual(await worker.prompt("follow-on", { signal: AbortSignal.timeout(3000) }), {
+        text: "summary", truncated: false,
+      });
+    } finally {
+      worker.dispose();
+    }
+  });
+}
+
+for (const disposition of ["handled", "rejected"] as const) {
+  test(`RPC interruption completes after ${disposition} preflight without settlement`, { timeout: 5000 }, async () => {
+    const worker = fakeWorker(`interrupt-${disposition}`);
+    try {
+      const prompt = worker.prompt("first");
+      const rejected = assert.rejects(prompt, { name: "RpcPromptInterruptedError" });
+      assert.deepEqual(await worker.interrupt(), { text: "", truncated: false });
+      await rejected;
+      assert.deepEqual(await worker.prompt("follow-on", { signal: AbortSignal.timeout(3000) }), {
+        text: "summary", truncated: false,
+      });
+    } finally {
+      worker.dispose();
+    }
+  });
+}
+
+test("interruption cancels the open dialog and discards a late response to the same dialog ID", { timeout: 5000 }, async () => {
+  const dialogs: Array<{ signal: AbortSignal; answer: (confirmed: boolean) => void }> = [];
+  let dialogOpened!: () => void;
+  const waitForDialog = () => new Promise<void>((resolve) => { dialogOpened = resolve; });
+  const worker = fakeWorker("interrupt-dialog", {
+    ui: { confirm: (_title: string, _message: string, { signal }: { signal: AbortSignal }) => new Promise<boolean>((answer) => {
+      dialogs.push({ signal, answer });
+      dialogOpened();
+    }) },
+  });
+  try {
+    const firstDialog = waitForDialog();
+    const rejected = assert.rejects(worker.prompt("first"), { name: "RpcPromptInterruptedError" });
+    await firstDialog;
+    await worker.interrupt();
+    await rejected;
+    assert.equal(dialogs[0]!.signal.aborted, true);
+
+    const secondDialog = waitForDialog();
+    const resumed = worker.prompt("follow-on");
+    await secondDialog;
+    assert.equal(dialogs[1]!.signal.aborted, false);
+    dialogs[0]!.answer(true);
+    await Promise.resolve();
+    dialogs[1]!.answer(false);
+    assert.deepEqual(await resumed, { text: "declined", truncated: false });
+  } finally {
+    worker.dispose();
+  }
+});
+
+test("an interruption handshake failure closes the worker instead of allowing resume", { timeout: 5000 }, async () => {
+  const worker = fakeWorker("interrupt-stop-failure");
+  try {
+    const rejected = assert.rejects(worker.prompt("first"), /cannot clear queue/);
+    await assert.rejects(worker.interrupt(), /cannot clear queue/);
+    await rejected;
+    assert.equal(worker.closed.aborted, true);
+    await assert.rejects(worker.prompt("follow-on"), /Worker is not running/);
+  } finally {
+    worker.dispose();
+  }
+});
+
 test("oversized unfinished RPC records fail the prompt and stop the child", { timeout: 8000 }, async () => {
   let child: ChildProcessWithoutNullStreams | undefined;
   const worker = createRpcWorker({
@@ -353,7 +452,7 @@ test("disposing an active RPC worker terminates its child", { timeout: 5000 }, a
   });
   const prompt = worker.prompt("stall", { signal: AbortSignal.timeout(3000) });
   worker.dispose();
-  await assert.rejects(prompt, /worker exited/);
+  await assert.rejects(prompt, /Worker disposed/);
   assert.equal(child?.killed, true);
 });
 
@@ -381,7 +480,7 @@ test("disposing a worker dismisses its open dialog and releases the shared queue
     await dialogOpened;
     const succeeding = next.prompt("ask", { signal: AbortSignal.timeout(3000) });
     stalled.dispose();
-    await assert.rejects(pending, /worker exited/);
+    await assert.rejects(pending, /Worker disposed/);
     assert.deepEqual(await succeeding, { text: "confirmed", truncated: false });
     assert.deepEqual(statuses, [true, false]);
   } finally {

@@ -9,7 +9,7 @@ The agent decides what to delegate from normal prompts. Work that needs reasonin
 - `delegate_tasks` with parent-agent-selected `fast`, `balanced`, or `deep` profiles
 - background jobs return IDs immediately after authorization and report results separately as they finish; `delegate_wait` collects their results when needed
 - direct Bash and PowerShell commands authorized by `pi-tool-guard`
-- `/cancel-worker 13` to cancel the queued or running job shown as `w13` in the live widget (the `w13` form is also accepted)
+- `delegate_cancel`, `delegate_pause`, and `delegate_resume` for main-agent job control; `/cancel-worker 13` also cancels the job shown as `w13` in the live widget
 - optional deadlines starting when a job launches; jobs have no timeout by default
 - session-wide coordinator queues jobs across overlapping calls and limits concurrent execution
 - one-level nested delegation by default, with a shared coordinator and descendant cancellation
@@ -189,7 +189,7 @@ A blocking agent-only batch can use the existing form:
 
 The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out to infer it from the active parent model. Empty or whitespace-only values also use automatic routing. A non-empty task model set overrides automatic routing only for that task; unknown names are rejected. Tasks must use the structured object format shown above.
 
-`timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the worker is launched, not while it waits in the queue. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
+`timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the worker is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 
 `tools` is an optional non-empty array of distinct tool names for one task. It must be a subset of `PI_DELEGATE_TOOLS` (or the default `read,write,edit,bash,codemode,tool_search,delegate_tasks,consult_advisor` for eligible depth-one workers; depth-two workers cannot delegate, and `consult_advisor` is available only where a higher tier exists). For read-only tasks, use `"tools": ["read", "codemode", "tool_search"]` when all three tools are in the worker allowlist. Do not exclude `codemode` or `tool_search` just because the task is read-only. Add `bash` only when command access is needed. Explicit tool restrictions remain authoritative; no tools are added automatically. `codemode` runs JavaScript scripts that call available tools; `tool_search` finds and declares deferred tools, such as MCP tools. Both are available by default at either depth. To allow file search tools (`grep`, `find`, or `ls`) in a subset, first add them to `PI_DELEGATE_TOOLS`. Omitting `tools` preserves the current worker behavior.
 
@@ -224,11 +224,25 @@ The main agent can call `delegate_status` with `{}` to list active jobs or with 
 
 Lookup by ID also covers the last 50 finished jobs in the current session. Session switches and reloads clear this history. A missing ID does not imply the job is still running.
 
+### Cancel, pause, and resume jobs
+
+The main agent can call these top-level tools with a direct job ID, for example `{ "id": "w3" }`:
+
+- `delegate_cancel` permanently cancels a queued or running agent or command job. It also cancels a job that is pausing, paused, or waiting to resume. Cancelling a parent also cancels its descendants. `/cancel-worker <id>` uses the same cancellation path.
+- `delegate_pause` interrupts a running top-level background agent job and returns `pausing`. It does not support commands, nested jobs, or queued jobs. The job becomes `paused` only after the interrupted turn settles and its active slot is released.
+- `delegate_resume` resumes a paused job and returns `resuming` while it waits for an active slot. It starts a new turn in the same worker process and session, with the same job ID. It does not resume an interrupted tool call or undo its side effects.
+
+Repeated valid requests return the current state without repeating the action. Unsupported, finished, and unknown jobs are distinguished from accepted requests. Use `delegate_status` or the live widget to check the state.
+
+Once a manually paused worker settles and releases its active slot, no new jobs launch until all manually paused workers resume and get active slots, or end. Background submissions can still queue, and already running jobs continue. Resumes get active capacity before queued launches. Automatic slot release and reacquisition for nested delegation is unchanged. A paused worker also retains its live-process capacity. Its deadline continues to run, including while it waits to resume. Paused jobs do not survive a session switch, reload, worker crash, or exit.
+
+To prevent deadlock, blocking delegation is rejected while any job is pausing or paused, and pause is rejected while a blocking batch is in flight.
+
 ### Wait for job results
 
-Use `delegate_wait` after doing work in parallel with background jobs. Call it with `{}` to wait for all direct jobs that are queued or running at the time of the call. This also returns recent background results that `delegate_wait` has not yet returned, so jobs that finished early are not missed. Jobs submitted later are not included.
+Use `delegate_wait` after doing work in parallel with background jobs. Call it with `{}` to wait for direct jobs that are queued or running at the time of the call. While a worker is pausing or paused and needs user action to resume, it skips and reports those workers and queued launches. This also returns recent background results that `delegate_wait` has not yet returned, so jobs that finished early are not missed. Jobs submitted later are not included.
 
-Use `{ "ids": ["w1", "w3"] }` to wait for only those jobs, including jobs that already finished. An unknown ID is an error. Finished results are available for the last 50 jobs in the session. The tool returns full results, including failures, cancellations, and timeouts. Cancelling the wait does not cancel the jobs.
+Use `{ "ids": ["w1", "w3"] }` to wait for only those jobs, including jobs that already finished. An unknown ID or an explicit wait for a pausing or paused job, or for a queued launch blocked by one, is an error. If a selected job becomes blocked during a wait, the tool returns control without cancelling jobs or marking unreturned results as collected. Finished results are available for the last 50 jobs in the session. The tool returns full results, including failures, cancellations, and timeouts. Cancelling the wait does not cancel the jobs.
 
 ## Environment settings
 

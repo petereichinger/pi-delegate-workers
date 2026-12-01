@@ -102,6 +102,10 @@ export function yieldWorkerSlot(endpoint: string, token: string, signal?: AbortS
   return control(endpoint, `yield ${token}`, signal);
 }
 
+export function pauseWorkerSlot(endpoint: string, token: string, signal?: AbortSignal): Promise<void> {
+  return control(endpoint, `pause ${token}`, signal);
+}
+
 export function resumeWorkerSlot(endpoint: string, token: string, signal?: AbortSignal): Promise<void> {
   return control(endpoint, `resume ${token}`, signal);
 }
@@ -123,6 +127,7 @@ export async function createWorkerCoordinator(limits: {
   const queue: Request[] = [];
   const sockets = new Set<Socket>();
   const leases = new Map<string, Lease>();
+  const manualHolds = new Set<Lease>();
   let active = 0;
   let closing = false;
   const liveRootCount = () => [...leases.values()].filter((lease) => lease.depth === 1).length;
@@ -132,6 +137,7 @@ export async function createWorkerCoordinator(limits: {
     for (const request of [...queue]) if (request.parent === lease || request.resume === lease) request.socket.destroy();
     lease.pendingResume?.destroy();
     leases.delete(lease.token);
+    manualHolds.delete(lease);
     if (lease.active) active--;
   };
   const drain = () => {
@@ -140,6 +146,7 @@ export async function createWorkerCoordinator(limits: {
       const index = queue.findIndex((request) => {
         if (request.socket.destroyed) return false;
         if (request.resume) return leases.has(request.resume.token);
+        if (manualHolds.size > 0) return false;
         if (leases.size >= limits.maxLive) return false;
         if (request.depth === 1 && maxDepth === 2 && liveRootCount() >= limits.maxLive - 1) return false;
         return !request.parent || leases.has(request.parent.token);
@@ -148,6 +155,7 @@ export async function createWorkerCoordinator(limits: {
       const request = queue.splice(index, 1)[0]!;
       if (request.resume) {
         request.resume.active = true;
+        manualHolds.delete(request.resume);
         request.resume.pendingResume = undefined;
         active++;
         request.socket.end("ok\n");
@@ -187,14 +195,16 @@ export async function createWorkerCoordinator(limits: {
         }
         queue.push({ socket, depth, parent });
         drain();
-      } else if (parts[0] === "yield" || parts[0] === "resume") {
+      } else if (parts[0] === "yield" || parts[0] === "pause" || parts[0] === "resume") {
         const lease = parts.length === 2 ? leases.get(parts[1]!) : undefined;
-        if (!lease || (parts[0] === "yield" && !lease.active) ||
+        if (!lease || (parts[0] === "pause" && lease.depth !== 1) ||
+          ((parts[0] === "yield" || parts[0] === "pause") && !lease.active) ||
           (parts[0] === "resume" && (lease.active || lease.pendingResume))) {
           socket.end("invalid request\n"); return;
         }
-        if (parts[0] === "yield") {
+        if (parts[0] === "yield" || parts[0] === "pause") {
           lease.active = false;
+          if (parts[0] === "pause") manualHolds.add(lease);
           active--;
           socket.end("ok\n");
           drain();

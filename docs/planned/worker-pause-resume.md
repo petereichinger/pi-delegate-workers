@@ -10,7 +10,8 @@ Support running, top-level background agent jobs first. The main agent already r
 - `delegate_resume({ id })` accepts a paused job and returns `resuming` while it waits for an active slot. Send no new prompt before the coordinator grants the slot.
 - Repeated requests return the current state without sending duplicate RPC commands or acquiring extra slots. Distinguish unsupported, finished, and unknown jobs from accepted requests.
 - Add `delegate_cancel({ id })` using the same cancellation path as `/cancel-worker`. Cancellation is permanent and works while a job is pausing, paused, or waiting to resume. Cancelling a parent retains the existing descendant cancellation behavior.
-- `delegate_wait` must not block the main agent on a job it needs to resume. An explicit wait on a pausing or paused job returns an error. If a selected job starts pausing during a wait, return control without cancelling any jobs or marking unreturned results as collected. A wait with no IDs skips and reports jobs already pausing or paused.
+- While a worker is pausing or paused and needs user action to resume, `delegate_wait` with no IDs skips and reports those workers and queued launches. Explicit waits for either return an error. If a selected job becomes blocked during a wait, return control without cancelling jobs or marking unreturned results as collected.
+- Reject blocking delegation while any job is pausing or paused. Reject pause while a blocking batch is in flight, to avoid deadlock.
 
 ## RPC interruption
 
@@ -39,7 +40,7 @@ Keep usage cumulative across attempts and report it once. Preserve `timeoutMs`: 
 
 ## Scheduler and cleanup
 
-Use the active/live capacity split in `extensions/coordinator.ts`. Release the active slot only after settlement, but retain the live-process slot and lease to keep the session in memory. Resume queues for active capacity through the coordinator without bypassing other jobs. Paused jobs can fill the live-process limit and prevent new launches until a worker finishes or is cancelled.
+Use the active/live capacity split in `extensions/coordinator.ts`. Release the active slot only after settlement, but retain the live-process slot and lease to keep the session in memory. Once a manually paused worker yields, launch no new jobs until all manually paused workers resume and get active slots, or end. Background submissions may queue, and existing running jobs continue. Grant resumes active capacity before queued launches. Paused jobs can also fill the live-process limit.
 
 Cancellation, timeout, and session shutdown interrupt both the pause handshake and queued resume. Paused jobs do not survive a session switch, reload, worker crash, or exit. Keep nesting out of v1: nested delegation automatically reacquires the parent's active slot after its children finish. Future support must coordinate that reacquisition with manual pause.
 
@@ -50,4 +51,4 @@ Cancellation, timeout, and session shutdown interrupt both the pause handshake a
 3. **Expose the controls.** Add the tools, status and widget states, wait behavior, and README documentation.
 4. **Test the failure paths.** Cover prompt preflight races, late settlement, partial output, both resumed phases, stale dialogs, duplicate requests, and stop failure with the fake RPC worker. Cover active-slot release, live-cap retention, queued resume, wait behavior, cancellation, deadline expiry, shutdown, and one final result without double-counted usage. Run `npm test` and `npm run typecheck`.
 
-**Acceptance test:** Pause a worker mid-investigation, let another job use its active slot, then resume the original ID and finish using evidence collected before the pause.
+**Acceptance test:** Pause a worker mid-investigation and queue a second job. Verify the second job does not start while the worker remains paused, and starts only after the worker resumes and gets an active slot or is cancelled. When resuming, finish the original ID using evidence collected before the pause.

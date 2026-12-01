@@ -32,6 +32,7 @@ import {
 import {
   createRpcWorker,
   RpcPromptError,
+  RpcPromptInterruptedError,
   MAX_INVESTIGATION_TEXT_CHARS,
   MAX_SYNTHESIS_TEXT_CHARS,
   sumUsage,
@@ -42,6 +43,7 @@ import {
   createRpcUiDialogQueue,
   type RpcUiDialogQueue,
 } from "./ui-dialog-queue.ts";
+import { createWorkerPause, type PauseStatus } from "./worker-pause.ts";
 import { createWidgetRefresh, type WidgetRefresh } from "./widget-refresh.ts";
 import { authorizeCommand, executeCommand, SHELLS, type CommandTask, type Shell } from "./command-task.ts";
 import { ADVISOR_TIERS_ENV, ADVISOR_TOOL, inheritedAdvisorTiers, registerAdvisor, routeWorkerTiers } from "./advisor.ts";
@@ -78,6 +80,7 @@ type WorkerState = {
   nestedLines?: string[];
   abortController: AbortController;
   cancelRequested: boolean;
+  pause?: ReturnType<typeof createWorkerPause>;
 };
 
 const DELEGATE_JOB_HISTORY_LIMIT = 50;
@@ -90,13 +93,16 @@ type JobStatus = {
   tool?: string;
 };
 
-type WorkerUiState = "queued" | "starting" | "working" | "synthesizing" | "done" | "cancelled" | "timed out" | "error";
+type WorkerUiState = PauseStatus | "queued" | "starting" | "working" | "synthesizing" | "done" | "cancelled" | "timed out" | "error";
 
 const WORKER_STATE_STYLES = {
   queued: { icon: "", fg: "muted" },
   starting: { icon: "", fg: "muted" },
   working: { icon: "", fg: "accent" },
   synthesizing: { icon: "", fg: "warning" },
+  pausing: { icon: "", fg: "warning" },
+  paused: { icon: "", fg: "warning" },
+  resuming: { icon: "", fg: "muted" },
   done: { icon: "", fg: "success" },
   cancelled: { icon: "", fg: "warning" },
   "timed out": { icon: "", fg: "warning" },
@@ -357,6 +363,7 @@ const RESULT_SEPARATOR = "\n\n---\n\n";
 const RESULT_OUTPUT_PREVIEW_ROWS = 3;
 type ResultOutputRange = { start: number; end: number; commandSummary?: string };
 type ResultRenderDetails = { outputRanges?: ResultOutputRange[] };
+type WaitResultDetails = ResultRenderDetails & { ids: string[]; skippedIds?: string[] };
 
 function formatResults(results: JobResult[]): { text: string; outputRanges: ResultOutputRange[] } {
   let text = "";
@@ -435,6 +442,7 @@ function renderResults(text: string, outputRanges: ResultOutputRange[] | undefin
 }
 
 function getWorkerUiState(status: string): WorkerUiState {
+  if (status === "pausing" || status === "paused" || status === "resuming") return status;
   if (status === "queued") return "queued";
   if (status === "synthesizing") return "synthesizing";
   if (status === "done") return "done";
@@ -458,6 +466,7 @@ function compactStatusText(text: string): string {
 export function activeJobStatus(state: WorkerState): JobStatus {
   const base = { id: state.id, label: compactStatusText(state.task) };
   if (state.cancelRequested) return { ...base, status: "cancelling" };
+  if (state.pause?.status) return { ...base, status: state.pause.status };
   if (["done", "cancelled", "timed out", "error"].includes(state.status)) {
     return { ...base, status: "finishing" };
   }
@@ -496,7 +505,7 @@ export function formatWorkerDisplayLines(
 }
 
 export function formatWorkerWidgetLines(
-  states: Array<Pick<WorkerState, "id" | "task" | "profile" | "status" | "latestMessage" | "nestedLines">>,
+  states: Array<Pick<WorkerState, "id" | "task" | "profile" | "status" | "latestMessage" | "nestedLines" | "pause">>,
   fg: (color: (typeof WORKER_STATE_STYLES)[WorkerUiState]["fg"], text: string) => string,
 ): string[] {
   return states
@@ -506,10 +515,15 @@ export function formatWorkerWidgetLines(
       return left[0]! - right[0]! || (left[1] ?? 0) - (right[1] ?? 0);
     })
     .flatMap((worker) => {
-      const uiState = getWorkerUiState(worker.status);
+      const pauseStatus = worker.status === "cancelled" ? undefined : worker.pause?.status;
+      const uiState = getWorkerUiState(pauseStatus ?? worker.status);
       const style = WORKER_STATE_STYLES[uiState];
       const label = fg(style.fg, `${style.icon} ${worker.id} [${worker.profile}]`);
-      return [...formatWorkerDisplayLines(label, worker.task, worker.latestMessage), ...(worker.nestedLines ?? [])];
+      const activity = pauseStatus === "pausing" ? "Pausing: waiting for the current turn to stop"
+        : pauseStatus === "paused" ? "Paused"
+        : pauseStatus === "resuming" ? "Resuming: waiting for a worker slot"
+        : worker.latestMessage;
+      return [...formatWorkerDisplayLines(label, worker.task, activity), ...(worker.nestedLines ?? [])];
     });
 }
 
@@ -544,6 +558,7 @@ export async function runTask(
     workerToken?: string;
     maxDepth?: number;
     state?: WorkerState;
+    onPauseChange?: (id: string, status: PauseStatus | undefined) => void;
   },
 ): Promise<DelegatedResult> {
   const abortController = options.state?.abortController ?? new AbortController();
@@ -602,6 +617,13 @@ export async function runTask(
   };
   state.status = "starting";
   state.latestMessage = compactActivity(`Starting: ${task.task}`);
+  const pause = options.background && (options.workerDepth ?? 1) === 1 && options.coordinatorEndpoint && options.workerToken
+    ? createWorkerPause(worker, options.coordinatorEndpoint, options.workerToken, signal, () => {
+        options.onPauseChange?.(id, state.pause?.status);
+        updateWidget();
+      })
+    : undefined;
+  state.pause = pause;
   workers.set(id, state);
   updateWidget();
   const startedAt = Date.now();
@@ -626,28 +648,18 @@ export async function runTask(
     return true;
   };
 
-  const onEvent = (event: RpcEvent) => {
-    if (handleToolEvent(event, "Thinking about the next step")) return;
+  const trackPhase = (status: "running" | "synthesizing", startMessage: string, idleMessage: string) => (event: RpcEvent) => {
+    if (handleToolEvent(event, idleMessage)) return;
     if (event.type === "message_start" && event.message?.role === "assistant") {
-      state.latestMessage = "Thinking about the next step";
+      state.latestMessage = idleMessage;
       updateWidget();
-      return;
-    }
-
-    if (event.type === "agent_start") {
-      state.status = "running";
-      state.latestMessage = compactActivity(`Investigating: ${task.task}`);
+    } else if (event.type === "agent_start") {
+      state.status = status;
+      state.latestMessage = startMessage;
       updateWidget();
-      return;
-    }
-
-    if (
-      event.type === "message_update" &&
-      event.assistantMessageEvent?.type === "text_delta"
-    ) {
+    } else if (event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta") {
       const previousMessage = state.latestMessage;
-      if (state.latestMessage === "Thinking about the next step") state.latestMessage = "";
-      state.latestMessage = appendWorkerActivity(state.latestMessage, event.assistantMessageEvent.delta);
+      state.latestMessage = appendWorkerActivity(previousMessage === idleMessage ? "" : previousMessage, event.assistantMessageEvent.delta);
       if (state.latestMessage !== previousMessage) updateWidget(true);
     }
   };
@@ -665,51 +677,52 @@ export async function runTask(
   };
 
   let investigation: { text: string; truncated?: boolean } | undefined;
+  let interrupted: RpcPromptInterruptedError["output"] | undefined;
+  const runPhase = async (prompt: string, phase: "investigation" | "synthesis", onEvent: (event: RpcEvent) => void) => {
+    let nextPrompt = prompt;
+    for (;;) {
+      while (pause?.pending) await pause.pending;
+      signal.throwIfAborted();
+      try {
+        return await worker.prompt(nextPrompt, {
+          signal,
+          maxTextChars: phase === "investigation" ? MAX_INVESTIGATION_TEXT_CHARS : MAX_SYNTHESIS_TEXT_CHARS,
+          onEvent,
+        });
+      } catch (error) {
+        if (!(error instanceof RpcPromptInterruptedError) || !pause?.pending) throw error;
+        activeTools.clear();
+        interrupted = error.output.text.trim() ? error.output : interrupted ?? error.output;
+        const excerpt = phase === "investigation" ? investigationFallback(interrupted) : "";
+        nextPrompt = [
+          prompt,
+          "The previous turn was interrupted. Continue the task using completed tool results in this session. Check current files or tool state before repeating an interrupted action.",
+          ...(excerpt ? [`Incomplete output from the interrupted investigation:\n${excerpt}`] : []),
+        ].join("\n\n");
+      }
+    }
+  };
   try {
-    investigation = await worker.prompt(
+    investigation = await runPhase(
       buildWorkerPrompt(task.task, options.sharedContext),
-      {
-        onEvent,
-        signal,
-        maxTextChars: MAX_INVESTIGATION_TEXT_CHARS,
-      },
+      "investigation",
+      trackPhase("running", compactActivity(`Investigating: ${task.task}`), "Thinking about the next step"),
     );
+    interrupted = undefined;
 
     activeTools.clear();
     state.status = "synthesizing";
     state.latestMessage = "Synthesizing findings";
     updateWidget();
 
-    const summary = await worker.prompt(buildSummaryPrompt(task.task), {
-      signal,
-      maxTextChars: MAX_SYNTHESIS_TEXT_CHARS,
-      onEvent: (event: RpcEvent) => {
-        if (handleToolEvent(event, "Synthesizing findings")) return;
-        if (event.type === "message_start" && event.message?.role === "assistant") {
-          state.latestMessage = "Synthesizing findings";
-          updateWidget();
-          return;
-        }
+    const summary = await runPhase(
+      buildSummaryPrompt(task.task),
+      "synthesis",
+      trackPhase("synthesizing", "Synthesizing findings", "Synthesizing findings"),
+    );
 
-        if (event.type === "agent_start") {
-          state.status = "synthesizing";
-          state.latestMessage = "Synthesizing findings";
-          updateWidget();
-          return;
-        }
-
-        if (
-          event.type === "message_update" &&
-          event.assistantMessageEvent?.type === "text_delta"
-        ) {
-          const previousMessage = state.latestMessage;
-          if (state.latestMessage === "Synthesizing findings") state.latestMessage = "";
-          state.latestMessage = appendWorkerActivity(state.latestMessage, event.assistantMessageEvent.delta);
-          if (state.latestMessage !== previousMessage) updateWidget(true);
-        }
-      },
-    });
-
+    while (pause?.pending) await pause.pending;
+    signal.throwIfAborted();
     let summaryText = summary.text.trim();
     if (!summaryText) summaryText = investigationFallback(investigation);
     else if (summary.truncated) summaryText += "\n\n[synthesis text truncated before returning to parent agent]";
@@ -737,7 +750,7 @@ export async function runTask(
       : cancelled
         ? `Worker ${id} was cancelled.`
         : error instanceof Error ? error.message : String(error);
-    const partial = error instanceof RpcPromptError ? error.output : undefined;
+    const partial = error instanceof RpcPromptError && error.output.text ? error.output : interrupted;
     const investigationOutput = investigation ?? partial;
     const findings = investigationOutput ? investigationFallback(investigationOutput) : "";
     const partialSummary = investigation && partial ? truncateFallback(partial.text) : "";
@@ -746,6 +759,7 @@ export async function runTask(
       ...(findings ? [`${investigation ? "Investigation output" : "Partial investigation output"}:\n${findings}`] : []),
       ...(partialSummary ? [`Partial synthesis output:\n${partialSummary}${partial?.truncated ? "\n\n[synthesis text capture truncated]" : ""}`] : []),
     ].join("\n\n");
+    state.pause = undefined;
     state.status = timedOut ? "timed out" : cancelled ? "cancelled" : "error";
     state.latestMessage = timedOut ? "Timed out" : cancelled ? "Cancelled" : `Error: ${message}`;
     updateWidget();
@@ -829,6 +843,7 @@ export async function scheduleTask(
     depth?: number;
     parentToken?: string;
     maxDepth?: number;
+    onPauseChange?: (id: string, status: PauseStatus | undefined) => void;
   },
 ): Promise<JobResult> {
   const startedWaiting = Date.now();
@@ -911,6 +926,20 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
   const queued = new Map<string, WorkerState>();
   const recent = new Map<string, { result: JobResult; pendingCollection: boolean }>();
   const jobs = new Map<string, Promise<JobResult>>();
+  const pauseWatchers = new Set<(id: string) => void>();
+  const onPauseChange = (id: string, status: PauseStatus | undefined) => {
+    if (status === "pausing") for (const watcher of pauseWatchers) watcher(id);
+  };
+  const needsResume = (state: WorkerState | undefined) => !state?.cancelRequested && (
+    state?.pause?.status === "pausing" || state?.pause?.status === "paused"
+  );
+  const pauseBlocker = () => [...workers.values()].find(needsResume)?.id;
+  const isQueuedForLaunch = (id: string) => queued.get(id)?.status === "queued";
+  const checkBlockingAllowed = () => {
+    const blocker = pauseBlocker();
+    if (blocker) throw new Error(`Blocking delegation is unavailable while job ${blocker} is pausing or paused. Resume or cancel it first, or submit the new jobs in background mode.`);
+  };
+  let blockingBatches = 0;
   let lifetime = new AbortController();
   const widgetRefresh = createWidgetRefresh((ctx: ExtensionContext) => {
     if (!lifetime.signal.aborted) refreshUi(ctx, workers, queued);
@@ -1036,8 +1065,24 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", stopJobs);
 
+  const getJobForControl = (id: string) => {
+    const state = workers.get(id) ?? queued.get(id);
+    if (recent.has(id) || (state && activeJobStatus(state).status === "finishing")) {
+      throw new Error(`Delegate job ${id} is already finished.`);
+    }
+    if (!state) throw new Error(`Delegate job ${id} not found in this session's active jobs or recent history.`);
+    return state;
+  };
+  const cancelJob = (state: WorkerState, ctx: ExtensionContext) => {
+    if (requestWorkerCancellation(state)) {
+      state.status = "cancelled";
+      state.latestMessage = "Cancelling";
+      widgetRefresh.immediate(ctx);
+    }
+    return "cancelling";
+  };
   pi.registerCommand("cancel-worker", {
-    description: "Cancel one queued or running delegate job by ID",
+    description: "Cancel one active delegate job by ID",
     getArgumentCompletions: (prefix) => {
       const normalizedPrefix = prefix.trim().toLowerCase();
       const items = [...workers.keys(), ...queued.keys()]
@@ -1055,23 +1100,50 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         return;
       }
 
-      const state = workers.get(id) ?? queued.get(id);
-      if (!state || state.cancelRequested) {
-        const active = [...workers.keys(), ...queued.keys()];
-        const suffix = active.length > 0
-          ? ` Active jobs: ${active.join(", ")}.`
-          : " No jobs are currently running.";
-        ctx.ui.notify(`Job ${id} is not available for cancellation.${suffix}`, "warning");
-        return;
+      try {
+        cancelJob(getJobForControl(id), ctx);
+        ctx.ui.notify(`Cancelling job ${id}...`, "info");
+      } catch (error) {
+        ctx.ui.notify(error instanceof Error ? error.message : String(error), "warning");
       }
-
-      requestWorkerCancellation(state);
-      state.status = "cancelled";
-      state.latestMessage = "Cancelling";
-      widgetRefresh.immediate(ctx);
-      ctx.ui.notify(`Cancelling job ${id}...`, "info");
     },
   });
+
+  if (!inheritedEndpoint) {
+    const controls = {
+      cancel: "Permanently cancel an active delegate job, including queued or paused jobs.",
+      pause: "Interrupt a running background agent job and stop new jobs from launching once it settles.",
+      resume: "Queue a paused background agent job to continue in the same worker session.",
+    } as const;
+    for (const action of ["cancel", "pause", "resume"] as const) {
+      pi.registerTool({
+        name: `delegate_${action}`,
+        label: `Delegate ${action[0]!.toUpperCase()}${action.slice(1)}`,
+        description: controls[action],
+        promptSnippet: controls[action],
+        parameters: Type.Object({
+          id: Type.String({ minLength: 1, description: "Job ID returned by delegate_tasks, such as w3." }),
+        }, { additionalProperties: false }),
+        async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+          signal?.throwIfAborted();
+          const id = normalizeWorkerId(params.id);
+          if (!id) throw new Error(`Invalid delegate job ID: ${JSON.stringify(params.id)}.`);
+          const state = getJobForControl(id);
+          let status: string;
+          if (action === "cancel") status = cancelJob(state, ctx);
+          else {
+            if (state.cancelRequested) throw new Error(`Delegate job ${id} is cancelling.`);
+            if (!state.pause) throw new Error(`Only running top-level background agent jobs support ${action}.`);
+            if (action === "pause" && !state.pause.status && blockingBatches > 0) {
+              throw new Error("Cannot pause a worker while blocking delegation is in progress.");
+            }
+            status = action === "pause" ? state.pause.pause() : state.pause.resume() ?? state.status;
+          }
+          return { content: [{ type: "text", text: `Job ${id}: ${status}.` }], details: { id, status } };
+        },
+      });
+    }
+  }
 
   if (!inheritedEndpoint) pi.registerTool({
     name: "delegate_status",
@@ -1082,14 +1154,20 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       id: Type.Optional(Type.String({ minLength: 1, description: "Job ID returned by delegate_tasks, such as w3. Omit to list active jobs." })),
     }, { additionalProperties: false }),
     async execute(_toolCallId, { id }) {
+      const blocker = pauseBlocker();
+      const describeJob = (state: WorkerState) => {
+        const status = activeJobStatus(state);
+        if (blocker && status.status === "queued") status.progress = `Waiting for ${blocker} to resume or end`;
+        return status;
+      };
       let jobs: JobStatus[];
       if (id === undefined) {
-        jobs = [...workers.values(), ...queued.values()].map(activeJobStatus);
+        jobs = [...workers.values(), ...queued.values()].map(describeJob);
       } else {
         const key = normalizeWorkerId(id);
         const active = key ? workers.get(key) ?? queued.get(key) : undefined;
         const result = key ? recent.get(key)?.result : undefined;
-        jobs = active ? [activeJobStatus(active)] : result ? [{
+        jobs = active ? [describeJob(active)] : result ? [{
           id: result.id,
           label: compactStatusText(result.task),
           status: resultStatus(result),
@@ -1105,17 +1183,24 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     name: "delegate_wait",
     label: "Wait for Delegate Jobs",
     description: "Wait for direct delegate jobs in this session and return their results.",
-    promptSnippet: "Wait for selected delegate jobs, or collect all outstanding delegate results.",
+    promptSnippet: "Wait for selected delegate jobs, or collect outstanding results without waiting on paused jobs or launches blocked by a pause.",
     parameters: Type.Object({
       ids: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
         minItems: 1,
         uniqueItems: true,
-        description: "Job IDs returned by delegate_tasks. Omit to collect all queued and running jobs and recent background results not yet returned by delegate_wait.",
+        description: "Job IDs returned by delegate_tasks. Omit to skip paused jobs and launches waiting for them to resume or end.",
       })),
     }, { additionalProperties: false }),
-    renderResult(result: AgentToolResult<ResultRenderDetails>, options, theme) {
+    renderResult(result: AgentToolResult<WaitResultDetails>, options, theme) {
       const text = result.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-      return renderResults(text, result.details?.outputRanges, options.expanded, theme);
+      const ranges = result.details?.outputRanges;
+      const end = ranges?.at(-1)?.end;
+      if (!result.details?.skippedIds?.length || end === undefined) return renderResults(text, ranges, options.expanded, theme);
+      const rendered = new Container();
+      rendered.addChild(renderResults(text.slice(0, end), ranges, options.expanded, theme));
+      rendered.addChild(new Spacer(1));
+      rendered.addChild(renderResults(text.slice(end).trim(), undefined, options.expanded, theme));
+      return rendered;
     },
     async execute(_toolCallId, { ids }, signal, onUpdate) {
       const waitSignal = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
@@ -1130,30 +1215,57 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         ...jobs.keys(),
         ...[...recent].flatMap(([id, job]) => job.pendingCollection ? [id] : []),
       ];
-      if (selected.length === 0) {
-        return { content: [{ type: "text", text: "No active delegate jobs." }], details: { ids: [] } };
+      const uniqueIds = [...new Set(selected)];
+      const blocker = pauseBlocker();
+      const skipped = uniqueIds.flatMap((id) => {
+        const paused = needsResume(workers.get(id)) ? id : isQueuedForLaunch(id) ? blocker : undefined;
+        return paused ? [{ id, paused }] : [];
+      });
+      const skippedIds = skipped.map(({ id }) => id);
+      const pausedError = (id: string, blocker: string) => new Error(id === blocker
+        ? `Delegate job ${id} is pausing or paused. Resume or cancel it before waiting.`
+        : `Delegate job ${id} is queued while job ${blocker} is pausing or paused. Resume or cancel ${blocker} before waiting.`);
+      if (ids && skipped[0]) throw pausedError(skipped[0].id, skipped[0].paused);
+      const skippedText = skippedIds.length ? `Skipped jobs that are pausing, paused, or waiting to launch: ${skippedIds.join(", ")}.` : "";
+      const jobIds = uniqueIds.filter((id) => !skippedIds.includes(id));
+      const skippedDetails = skippedIds.length ? { skippedIds } : {};
+      if (jobIds.length === 0) {
+        return {
+          content: [{ type: "text", text: skippedText || "No active delegate jobs." }],
+          details: { ids: [], ...skippedDetails },
+        };
       }
 
-      const jobIds = [...new Set(selected)];
       const pending = jobIds.map((id) => jobs.get(id) ?? recent.get(id)!.result);
-      if (jobIds.some((id) => jobs.has(id))) {
-        onUpdate?.({ content: [{ type: "text", text: `Waiting for delegate jobs: ${jobIds.join(", ")}…` }], details: {} });
-      }
       let listener: Disposable | undefined;
+      let onPause: ((id: string) => void) | undefined;
       try {
-        const abort = new Promise<never>((_, reject) => {
+        const interrupted = new Promise<never>((_, reject) => {
           listener = addAbortListener(waitSignal, () => reject(waitSignal.reason));
+          onPause = (blocker) => {
+            const blocked = jobIds.find((id) => id === blocker || isQueuedForLaunch(id));
+            if (blocked) reject(pausedError(blocked, blocker));
+          };
+          pauseWatchers.add(onPause);
         });
-        const results = await Promise.race([Promise.all(pending), abort]);
+        const completion = Promise.race([Promise.all(pending), interrupted]);
+        if (jobIds.some((id) => jobs.has(id))) {
+          onUpdate?.({ content: [{ type: "text", text: `Waiting for delegate jobs: ${jobIds.join(", ")}…` }], details: { ids: jobIds, ...skippedDetails } });
+        }
+        const results = await completion;
         waitSignal.throwIfAborted();
         const { text, outputRanges } = formatResults(results);
         for (const id of jobIds) {
           const job = recent.get(id);
           if (job) job.pendingCollection = false;
         }
-        return { content: [{ type: "text", text }], details: { ids: jobIds, outputRanges } };
+        return {
+          content: [{ type: "text", text: skippedText ? `${text}\n\n${skippedText}` : text }],
+          details: { ids: jobIds, outputRanges, ...skippedDetails },
+        };
       } finally {
         listener?.[Symbol.dispose]();
+        if (onPause) pauseWatchers.delete(onPause);
       }
     },
   });
@@ -1255,6 +1367,8 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         throw new Error(`Supply between 1 and ${maxWorkers} tasks and commands in total.`);
       }
       const background = params.mode === "background";
+      const blocking = !background && !inheritedEndpoint;
+      if (blocking) checkBlockingAllowed();
       if (inheritedEndpoint && (background || commands.length > 0)) {
         throw new Error("Nested delegation supports only blocking agent tasks.");
       }
@@ -1271,6 +1385,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       submissionSignal.throwIfAborted();
       const scheduler = await getCoordinator();
       submissionSignal.throwIfAborted();
+      if (blocking) {
+        checkBlockingAllowed();
+        blockingBatches++;
+      }
       if (inheritedEndpoint && nestedCallActive) throw new Error("Only one nested delegate_tasks call may run at a time");
       if (inheritedEndpoint) nestedCallActive = true;
       let yielded = false;
@@ -1290,6 +1408,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
             uiDialogQueue,
             reportInputStatus,
             widgetRefresh,
+            onPauseChange,
             depth: depth + 1,
             parentToken: inheritedEndpoint ? process.env.PI_DELEGATE_WORKER_TOKEN : undefined,
             maxDepth,
@@ -1338,6 +1457,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           if (yielded) await resumeWorkerSlot(inheritedEndpoint!, process.env.PI_DELEGATE_WORKER_TOKEN!, signal);
         } finally {
           if (inheritedEndpoint) nestedCallActive = false;
+          if (blocking) blockingBatches--;
         }
       }
 

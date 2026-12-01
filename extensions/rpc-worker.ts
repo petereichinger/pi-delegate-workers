@@ -11,6 +11,7 @@ export type RpcEvent = any;
 
 const MAX_STDERR_CHARS = 8_192;
 const MAX_RPC_RECORD_BYTES = 16 * 1024 * 1024;
+const INTERRUPTION_TIMEOUT_MS = 30_000;
 export const MAX_INVESTIGATION_TEXT_CHARS = 32_768;
 export const MAX_SYNTHESIS_TEXT_CHARS = 16_384;
 
@@ -39,7 +40,16 @@ export class RpcPromptError extends Error {
   }
 }
 
+export class RpcPromptInterruptedError extends RpcPromptError {
+  constructor(output: PromptOutput) {
+    super("Worker prompt interrupted", output);
+    this.name = "RpcPromptInterruptedError";
+  }
+}
+
 export type RpcWorker = {
+  readonly closed: AbortSignal;
+  interrupt(): Promise<{ text: string; truncated: boolean }>;
   prompt(
     message: string,
     options?: { onEvent?: (event: RpcEvent) => void; signal?: AbortSignal; maxTextChars?: number }
@@ -122,6 +132,7 @@ type ActivePrompt = {
   truncated: boolean;
   maxTextChars: number;
   assistantFailure?: string;
+  disposition?: string;
   onEvent?: (event: RpcEvent) => void;
   resolve: (value: { text: string; truncated: boolean }) => void;
   reject: (error: Error) => void;
@@ -369,16 +380,32 @@ export function createRpcWorker(options: {
 
   let disposed = false;
   let awaitingAbortedSettle: string | undefined;
-  const dialogController = new AbortController();
+  let dialogController = new AbortController();
+  const closedController = new AbortController();
+  let interruption: {
+    prompt: ActivePrompt;
+    clearId: string;
+    abortId?: string;
+    abortAcknowledged: boolean;
+    abortBeforeStart: boolean;
+    settled: boolean;
+    resolve: (output: { text: string; truncated: boolean }) => void;
+    reject: (error: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+    promise: Promise<{ text: string; truncated: boolean }>;
+  } | undefined;
   let stderr: StderrBuffer = { text: "", truncated: false };
   let activePrompt: ActivePrompt | undefined;
   let usage = emptyUsage();
+  const pendingDialogs = new Set<string>();
 
   proc.stderr.on("data", (chunk) => {
     stderr = appendStderr(stderr, chunk.toString("utf8"));
   });
 
-  const respondToUiRequest = (id: string, response: Record<string, unknown>) => {
+  const respondToUiRequest = (id: string, response: Record<string, unknown>, signal?: AbortSignal) => {
+    if (signal?.aborted) return;
+    pendingDialogs.delete(id);
     try {
       send({ type: "extension_ui_response", id, ...response });
     } catch {
@@ -408,28 +435,30 @@ export function createRpcWorker(options: {
       return;
     }
 
-    const dialogOptions = { signal: dialogController.signal, ...(timeout === undefined ? {} : { timeout }) };
+    const dialogSignal = dialogController.signal;
+    const respond = (response: Record<string, unknown>) => respondToUiRequest(event.id, response, dialogSignal);
+    const dialogOptions = { signal: dialogSignal, ...(timeout === undefined ? {} : { timeout }) };
     const prefix = options.uiPrefix ? `[${options.uiPrefix}] ` : "[delegate worker] ";
     const inputLabel = `${prefix}${event.title ?? "Waiting for input"}`;
     const invokeUiMethod = async () => {
       if (event.method === "select") {
         const value = await ui.select?.(`${prefix}${event.title ?? "Select"}`, event.options ?? [], dialogOptions);
-        respondToUiRequest(event.id, value === undefined ? { cancelled: true } : { value });
+        respond(value === undefined ? { cancelled: true } : { value });
         return;
       }
       if (event.method === "confirm") {
         const confirmed = await ui.confirm?.(`${prefix}${event.title ?? "Confirm"}`, String(event.message ?? ""), dialogOptions);
-        respondToUiRequest(event.id, { confirmed: Boolean(confirmed) });
+        respond({ confirmed: Boolean(confirmed) });
         return;
       }
       if (event.method === "input") {
         const value = await ui.input?.(`${prefix}${event.title ?? "Input"}`, event.placeholder, dialogOptions);
-        respondToUiRequest(event.id, value === undefined ? { cancelled: true } : { value });
+        respond(value === undefined ? { cancelled: true } : { value });
         return;
       }
       if (event.method === "editor") {
         const value = await ui.editor?.(`${prefix}${event.title ?? "Edit"}`, event.prefill, dialogOptions);
-        respondToUiRequest(event.id, value === undefined ? { cancelled: true } : { value });
+        respond(value === undefined ? { cancelled: true } : { value });
         return;
       }
       if (event.method === "notify") {
@@ -464,9 +493,7 @@ export function createRpcWorker(options: {
         await invokeUiMethod();
       }
     } catch {
-      if (isDialog) {
-        respondToUiRequest(event.id, { cancelled: true });
-      }
+      if (isDialog) respond({ cancelled: true });
     }
   };
 
@@ -478,17 +505,95 @@ export function createRpcWorker(options: {
     reject(new RpcPromptError(message, { text, truncated }));
   }
 
+  function failInterruption(error: Error) {
+    const current = interruption;
+    if (!current) return;
+    interruption = undefined;
+    clearTimeout(current.timer);
+    current.reject(error);
+  }
+
+  function closeWorker(error: Error) {
+    disposed = true;
+    dialogController.abort(error);
+    closedController.abort(error);
+    failInterruption(error);
+    rejectActivePrompt(error.message);
+  }
+
+  function terminateWorker(error: Error) {
+    if (disposed) return;
+    closeWorker(error);
+    proc.stdin.end();
+    proc.kill("SIGTERM");
+  }
+
+  function sendInterruptAbort(current: NonNullable<typeof interruption>) {
+    current.abortId = randomId("abort");
+    current.abortAcknowledged = false;
+    current.abortBeforeStart = current.prompt.disposition === undefined;
+    send({ id: current.abortId, type: "abort" });
+    for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
+  }
+
+  function finishInterruption() {
+    const current = interruption;
+    if (!current || !current.abortAcknowledged || current.prompt.disposition === undefined) return;
+    if (current.prompt.disposition === "started" && !current.settled) return;
+    interruption = undefined;
+    clearTimeout(current.timer);
+    const output = { text: current.prompt.text, truncated: current.prompt.truncated };
+    if (activePrompt === current.prompt) {
+      activePrompt = undefined;
+      current.prompt.cleanup();
+      current.prompt.reject(new RpcPromptInterruptedError(output));
+    }
+    current.resolve(output);
+  }
+
   parseJsonl(proc, (event) => {
     const eventUsage = getRpcEventUsage(event);
     if (eventUsage) usage = addUsage(usage, eventUsage);
 
     if (event.type === "extension_ui_request") {
+      if (event.id && dialogMethods.has(event.method)) {
+        pendingDialogs.add(event.id);
+        if (interruption || dialogController.signal.aborted) {
+          if (!interruption || interruption.abortId) respondToUiRequest(event.id, { cancelled: true });
+          return;
+        }
+      }
       const receivedAt = Date.now();
       const handleRequest = () => handleUiRequest(event, receivedAt);
       if (dialogMethods.has(event.method) && options.uiDialogQueue) {
         void options.uiDialogQueue.enqueue(handleRequest, dialogController.signal);
       } else {
         void handleRequest();
+      }
+    }
+
+    if (interruption) {
+      const current = interruption;
+      try {
+        if (event.type === "response" && event.id === current.clearId) {
+          if (!event.success) throw new Error(event.error || "Worker clear_queue failed");
+          sendInterruptAbort(current);
+        } else if (event.type === "response" && current.abortId !== undefined && event.id === current.abortId) {
+          if (!event.success) throw new Error(event.error || "Worker abort failed");
+          current.abortAcknowledged = true;
+          if (current.abortBeforeStart && current.prompt.disposition === "started" && !current.settled) sendInterruptAbort(current);
+        } else if (event.type === "response" && event.id === current.prompt.id) {
+          current.prompt.disposition = event.success ? event.data?.disposition : "rejected";
+          if (event.success && !["started", "handled"].includes(current.prompt.disposition ?? "")) {
+            throw new Error("Worker returned an unknown prompt disposition");
+          }
+          if (current.prompt.disposition === "started" && current.abortAcknowledged && current.abortBeforeStart && !current.settled) sendInterruptAbort(current);
+        } else if (event.type === "agent_settled") {
+          current.settled = true;
+        }
+      } catch (error) {
+        terminateWorker(error instanceof Error ? error : new Error(String(error)));
+        return;
       }
     }
 
@@ -500,7 +605,10 @@ export function createRpcWorker(options: {
       }
       return;
     }
-    if (!activePrompt) return;
+    if (!activePrompt) {
+      finishInterruption();
+      return;
+    }
 
     activePrompt.onEvent?.(event);
 
@@ -535,12 +643,23 @@ export function createRpcWorker(options: {
         : undefined;
     }
 
+    if (event.type === "response" && event.id === activePrompt.id && event.success && !interruption) {
+      activePrompt.disposition = event.data?.disposition;
+    }
+
+    if (interruption) {
+      finishInterruption();
+      return;
+    }
+
     if (event.type === "response" && event.id === activePrompt.id && event.success === false) {
       rejectActivePrompt(event.error || stderrDetail(stderr) || "Worker prompt failed");
       return;
     }
 
-    if (event.type === "agent_settled") {
+    if (event.type === "agent_settled" || (
+      event.type === "response" && event.id === activePrompt.id && activePrompt.disposition === "handled"
+    )) {
       const { assistantFailure, text, truncated, resolve, cleanup } = activePrompt;
       if (assistantFailure || event.aborted) {
         rejectActivePrompt(assistantFailure || "Worker run aborted");
@@ -550,32 +669,15 @@ export function createRpcWorker(options: {
       activePrompt = undefined;
       resolve({ text, truncated });
     }
-  }, () => {
-    disposed = true;
-    dialogController.abort();
-    rejectActivePrompt(`Worker RPC record exceeds ${MAX_RPC_RECORD_BYTES} bytes`);
-    try {
-      proc.stdin.end();
-    } catch {
-      // The worker may already be gone.
-    }
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // The worker may already be gone.
-    }
-  });
+  }, () => terminateWorker(new Error(`Worker RPC record exceeds ${MAX_RPC_RECORD_BYTES} bytes`)));
 
+  proc.stdin.on("error", terminateWorker);
   proc.on("error", (error) => {
-    disposed = true;
-    dialogController.abort();
-    rejectActivePrompt(error.message);
+    closeWorker(error);
   });
 
   proc.on("exit", (code, signal) => {
-    disposed = true;
-    dialogController.abort();
-    rejectActivePrompt(stderrDetail(stderr) || `worker exited with code=${code} signal=${signal}`);
+    closeWorker(new Error(stderrDetail(stderr) || `worker exited with code=${code} signal=${signal}`));
   });
 
   function send(command: unknown) {
@@ -586,10 +688,35 @@ export function createRpcWorker(options: {
   }
 
   return {
+    closed: closedController.signal,
+    interrupt() {
+      if (interruption) return interruption.promise;
+      if (disposed || proc.killed) return Promise.reject(new Error("Worker is not running"));
+      if (awaitingAbortedSettle) return Promise.reject(new Error("Worker is waiting for an aborted prompt to settle"));
+      if (!activePrompt) {
+        dialogController.abort(new Error("Worker paused"));
+        for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
+        return Promise.resolve({ text: "", truncated: false });
+      }
+      const prompt = activePrompt;
+      let resolve!: (output: { text: string; truncated: boolean }) => void;
+      let reject!: (error: Error) => void;
+      const promise = new Promise<{ text: string; truncated: boolean }>((res, rej) => { resolve = res; reject = rej; });
+      const timer = setTimeout(() => terminateWorker(new Error("Worker interruption timed out")), INTERRUPTION_TIMEOUT_MS);
+      interruption = { prompt, clearId: randomId("clear"), abortAcknowledged: false, abortBeforeStart: false, settled: false, resolve, reject, timer, promise };
+      dialogController.abort(new Error("Worker prompt interrupted"));
+      try {
+        send({ id: interruption.clearId, type: "clear_queue" });
+      } catch (error) {
+        terminateWorker(error instanceof Error ? error : new Error(String(error)));
+      }
+      return promise;
+    },
     prompt(message, options = {}) {
       if (disposed || proc.killed) {
         return Promise.reject(new Error("Worker is not running"));
       }
+      if (interruption) return Promise.reject(new Error("Worker interruption is in progress"));
       if (awaitingAbortedSettle) {
         return Promise.reject(new Error("Worker is waiting for an aborted prompt to settle"));
       }
@@ -607,6 +734,7 @@ export function createRpcWorker(options: {
         return Promise.reject(new Error("maxTextChars must be a positive integer"));
       }
 
+      if (dialogController.signal.aborted) dialogController = new AbortController();
       return new Promise<{ text: string; truncated: boolean }>((resolve, reject) => {
         const id = randomId("prompt");
         const abortHandler = () => {
@@ -617,7 +745,7 @@ export function createRpcWorker(options: {
           }
 
           if (!activePrompt || activePrompt.id !== id) return;
-          awaitingAbortedSettle = id;
+          if (!interruption) awaitingAbortedSettle = id;
           rejectActivePrompt("Worker prompt aborted");
         };
 
@@ -661,18 +789,7 @@ export function createRpcWorker(options: {
     },
 
     dispose() {
-      disposed = true;
-      dialogController.abort();
-      try {
-        proc.stdin.end();
-      } catch {
-        // ignore
-      }
-      try {
-        proc.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
+      terminateWorker(new Error("Worker disposed"));
     },
   };
 }

@@ -1,6 +1,8 @@
 const scenario = process.argv[2];
 let buffer = "";
 let prompts = 0;
+let firstPrompt;
+let aborts = 0;
 
 const usage = {
   input: 2,
@@ -43,6 +45,42 @@ async function finish(text, failure) {
 }
 
 function receive(record) {
+  if (record.type === "clear_queue" && scenario.startsWith("interrupt-")) {
+    const success = scenario !== "interrupt-stop-failure";
+    send({ type: "response", id: record.id, command: "clear_queue", success, error: success ? undefined : "cannot clear queue" });
+    return;
+  }
+  if (record.type === "abort" && scenario.startsWith("interrupt-")) {
+    aborts++;
+    if (scenario === "interrupt-dialog") {
+      send({ type: "response", id: record.id, command: "abort", success: true });
+      return;
+    }
+    if (aborts === 1 || scenario !== "interrupt-settle-first") {
+      send({ type: "response", id: record.id, command: "abort", success: true });
+    }
+    if (aborts === 1) {
+      send({ type: "extension_ui_request", id: "first-ack", method: "notify", message: "first abort acknowledged" });
+      setTimeout(() => {
+        if (scenario === "interrupt-handled" || scenario === "interrupt-rejected") {
+          send({ type: "response", id: firstPrompt.id, command: "prompt", success: scenario === "interrupt-handled", data: { disposition: "handled" }, error: "rejected" });
+        } else {
+          send({ type: "response", id: firstPrompt.id, command: "prompt", success: true, data: { disposition: "started" } });
+        }
+      }, 50);
+    } else {
+      send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "partial findings" } });
+      if (scenario === "interrupt-settle-first") {
+        send({ type: "agent_settled" });
+        send({ type: "extension_ui_request", id: "second-ack", method: "notify", message: "settled before abort acknowledgement" });
+        setTimeout(() => send({ type: "response", id: record.id, command: "abort", success: true }), 50);
+      } else {
+        send({ type: "extension_ui_request", id: "second-ack", method: "notify", message: "second abort acknowledged" });
+        setTimeout(() => send({ type: "agent_settled" }), 50);
+      }
+    }
+    return;
+  }
   if (record.type === "abort") {
     send({ type: "extension_ui_request", id: "abort-notice", method: "notify", message: "abort received" });
     if (scenario === "late-settle") {
@@ -55,12 +93,21 @@ function receive(record) {
     return;
   }
   if (record.type === "extension_ui_response") {
+    if (scenario === "interrupt-dialog" && prompts === 1) {
+      if (!aborts || !record.cancelled) process.exit(1);
+      send({ type: "agent_settled", aborted: true });
+      return;
+    }
     finish(record.confirmed ? "confirmed" : "declined");
     return;
   }
   if (record.type !== "prompt") return;
 
   prompts++;
+  if (scenario.startsWith("interrupt-") && scenario !== "interrupt-dialog" && prompts === 1) {
+    firstPrompt = record;
+    return;
+  }
   if (scenario === "exit") {
     process.stderr.write("x".repeat(10_000) + "failure at end", () => process.exit(17));
     return;
@@ -69,7 +116,7 @@ function receive(record) {
     send({ type: "response", id: record.id, command: "prompt", success: false, error: "prompt rejected" });
     return;
   }
-  send({ type: "response", id: record.id, command: "prompt", success: true });
+  send({ type: "response", id: record.id, command: "prompt", success: true, data: { disposition: "started" } });
   if (scenario === "stall" || (scenario === "late-settle" && prompts === 1)) return;
   if (scenario === "oversized") {
     process.stdout.write("x".repeat(16 * 1024 * 1024 + 1));
@@ -78,7 +125,7 @@ function receive(record) {
   if (scenario === "background-dialog") {
     send({ type: "extension_ui_request", id: "editor-text", method: "set_editor_text", text: "worker text" });
   }
-  if (scenario === "dialog" || scenario === "background-dialog") {
+  if (scenario === "dialog" || scenario === "background-dialog" || scenario === "interrupt-dialog") {
     send({ type: "extension_ui_request", id: "approval", method: "confirm", title: "Approve", message: "Continue?" });
     return;
   }

@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   createWorkerCoordinator,
   acquireWorkerSlot,
+  pauseWorkerSlot,
   resumeWorkerSlot,
   yieldWorkerSlot,
 } from "../extensions/coordinator.ts";
@@ -104,6 +105,66 @@ test("waiting parent releases active capacity but retains live capacity", { time
     parent.release();
     const root = await otherRoot;
     root.release();
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("manual pauses block root and child acquires until every hold ends", { timeout: 5000 }, async () => {
+  const coordinator = await createWorkerCoordinator({ maxActive: 3, maxLive: 6 });
+  try {
+    const first = await coordinator.acquire();
+    const second = await coordinator.acquire();
+    const nested = await coordinator.acquire(undefined, 2, first.token);
+    await yieldWorkerSlot(coordinator.endpoint, nested.token);
+    await pauseWorkerSlot(coordinator.endpoint, first.token);
+    await pauseWorkerSlot(coordinator.endpoint, second.token);
+    let started = 0;
+    const root = coordinator.acquire().then((slot) => { started++; return slot; });
+    const child = coordinator.acquire(undefined, 2, first.token).then((slot) => { started++; return slot; });
+    await resumeWorkerSlot(coordinator.endpoint, nested.token);
+    await resumeWorkerSlot(coordinator.endpoint, first.token);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(started, 0);
+    second.release();
+    const rootSlot = await root;
+    assert.equal(started, 1);
+    rootSlot.release();
+    const childSlot = await child;
+    childSlot.release();
+    nested.release();
+    first.release();
+  } finally {
+    await coordinator.close();
+  }
+});
+
+test("cancelled pending resume retains manual gate until successful resume", { timeout: 5000 }, async () => {
+  const coordinator = await createWorkerCoordinator({ maxActive: 1, maxLive: 4 });
+  try {
+    const paused = await coordinator.acquire();
+    await yieldWorkerSlot(coordinator.endpoint, paused.token);
+    const blocker = await coordinator.acquire();
+    const initialResume = resumeWorkerSlot(coordinator.endpoint, paused.token);
+    await yieldWorkerSlot(coordinator.endpoint, blocker.token);
+    await initialResume;
+    await pauseWorkerSlot(coordinator.endpoint, paused.token);
+    await resumeWorkerSlot(coordinator.endpoint, blocker.token);
+    const controller = new AbortController();
+    const pending = resumeWorkerSlot(coordinator.endpoint, paused.token, controller.signal);
+    let started = false;
+    const waiting = coordinator.acquire().then((slot) => { started = true; return slot; });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    controller.abort();
+    await assert.rejects(pending, /cancelled/);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(started, false);
+    const resuming = resumeWorkerSlot(coordinator.endpoint, paused.token);
+    blocker.release();
+    await resuming;
+    assert.equal(started, false);
+    paused.release();
+    (await waiting).release();
   } finally {
     await coordinator.close();
   }
