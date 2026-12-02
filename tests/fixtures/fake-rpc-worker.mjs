@@ -93,6 +93,11 @@ function receive(record) {
     return;
   }
   if (record.type === "extension_ui_response") {
+    if (scenario === "parent-bash" || scenario === "unavailable-parent-bash") {
+      if (record.id !== "worker-approval") process.exit(1);
+      finish(record.cancelled ? "cancelled" : record.value);
+      return;
+    }
     if (scenario === "interrupt-dialog" && prompts === 1) {
       if (!aborts || !record.cancelled) process.exit(1);
       send({ type: "agent_settled", aborted: true });
@@ -120,6 +125,13 @@ function receive(record) {
   if (scenario === "stall" || (scenario === "late-settle" && prompts === 1)) return;
   if (scenario === "oversized") {
     process.stdout.write("x".repeat(16 * 1024 * 1024 + 1));
+    return;
+  }
+  if (scenario === "parent-bash" || scenario === "unavailable-parent-bash") {
+    if ((process.env.PI_TOOL_GUARD_PARENT_BASH_V1 === "1") !== (scenario === "parent-bash")) process.exit(1);
+    const request = { command: "tool inspect", environment: "a".repeat(64), shellEnvironment: { PATH: "/bin" } };
+    send({ type: "extension_ui_request", id: "worker-approval", method: "select", title: `tool-guard:parent-bash:v1\n${JSON.stringify(request)}`,
+      options: ["allow", "deny", "unavailable"] });
     return;
   }
   if (scenario === "background-dialog") {

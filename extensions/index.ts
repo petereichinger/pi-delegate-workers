@@ -38,6 +38,7 @@ import {
   sumUsage,
   emptyUsage,
   type RpcEvent,
+  type ParentBashCallback,
 } from "./rpc-worker.ts";
 import {
   createRpcUiDialogQueue,
@@ -556,6 +557,7 @@ export async function runTask(
     coordinatorEndpoint?: string;
     workerDepth?: number;
     workerToken?: string;
+    parentBash?: ParentBashCallback;
     maxDepth?: number;
     state?: WorkerState;
     onPauseChange?: (id: string, status: PauseStatus | undefined) => void;
@@ -583,6 +585,7 @@ export async function runTask(
     uiPrefix: id,
     uiDialogQueue: options.uiDialogQueue,
     dialogsOnly: options.background,
+    parentBash: options.parentBash && ((request) => options.parentBash!({ ...request, signal: AbortSignal.any([request.signal, signal]) })),
     reportInputStatus: options.reportInputStatus,
     onDelegateWidget: (lines) => {
       const state = workers.get(id);
@@ -842,6 +845,7 @@ export async function scheduleTask(
     widgetRefresh?: WidgetRefresh<ExtensionContext>;
     depth?: number;
     parentToken?: string;
+    parentBash?: ParentBashCallback;
     maxDepth?: number;
     onPauseChange?: (id: string, status: PauseStatus | undefined) => void;
   },
@@ -1411,6 +1415,13 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
             onPauseChange,
             depth: depth + 1,
             parentToken: inheritedEndpoint ? process.env.PI_DELEGATE_WORKER_TOKEN : undefined,
+            parentBash: !inheritedEndpoint && ctx.mode === "tui" && ctx.hasUI ? async (request) => {
+              const replies: Promise<"allow" | "deny" | "unavailable">[] = [];
+              pi.events.emit("tool-guard:parent-bash:v1", { ...request, ctx, respond: (reply: typeof replies[number]) => replies.push(reply) });
+              const decisions = await Promise.all(replies);
+              if (request.signal.aborted || decisions.includes("deny")) return "deny";
+              return decisions.includes("allow") ? "allow" : "unavailable";
+            } : undefined,
             maxDepth,
           }).then((result) => {
             if (!inheritedEndpoint && !sessionSignal.aborted) {

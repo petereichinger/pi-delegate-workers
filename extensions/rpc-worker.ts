@@ -330,6 +330,20 @@ export function buildWorkerArgs(
   return args;
 }
 
+export type ParentBashRequest = {
+  command: string;
+  environment: string;
+  shellEnvironment: unknown;
+  startupEnv: NodeJS.ProcessEnv;
+  cwd: string;
+  worker: string;
+  signal: AbortSignal;
+};
+export type ParentBashCallback = (request: ParentBashRequest) => Promise<"allow" | "deny" | "unavailable">;
+const PARENT_BASH_PREFIX = "tool-guard:parent-bash:v1\n";
+const isParentBashRequest = (event: RpcEvent) => event.method === "select" &&
+  typeof event.title === "string" && event.title.startsWith(PARENT_BASH_PREFIX);
+
 export function createRpcWorker(options: {
   cwd: string;
   tools: string[];
@@ -347,6 +361,7 @@ export function createRpcWorker(options: {
   uiDialogQueue?: RpcUiDialogQueue;
   dialogsOnly?: boolean;
   reportInputStatus?: (active: boolean, label?: string) => void;
+  parentBash?: ParentBashCallback;
   spawnWorker?: (
     bin: string,
     args: string[],
@@ -354,6 +369,17 @@ export function createRpcWorker(options: {
   ) => ChildProcessWithoutNullStreams;
 }): RpcWorker {
   const bin = process.env.PI_DELEGATE_PI_BIN || "pi";
+  const startupEnv = { ...process.env };
+  delete startupEnv.PI_TOOL_GUARD_PARENT_BASH_V1;
+  if (options.parentBash) startupEnv.PI_TOOL_GUARD_PARENT_BASH_V1 = "1";
+  if (options.coordinatorEndpoint) Object.assign(startupEnv, {
+    PI_DELEGATE_COORDINATOR_ENDPOINT: options.coordinatorEndpoint,
+    PI_DELEGATE_WORKER_TOKEN: options.workerToken,
+    PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
+    PI_DELEGATE_WORKER_DEPTH: String(options.workerDepth),
+    PI_DELEGATE_MAX_DEPTH: String(options.maxDepth),
+    [ADVISOR_TIERS_ENV]: options.advisorTiers?.length ? JSON.stringify(options.advisorTiers) : undefined,
+  });
   const proc = (options.spawnWorker ?? spawn)(
     bin,
     buildWorkerArgs(options.tools, {
@@ -366,15 +392,7 @@ export function createRpcWorker(options: {
     {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      ...(options.coordinatorEndpoint ? { env: {
-        ...process.env,
-        PI_DELEGATE_COORDINATOR_ENDPOINT: options.coordinatorEndpoint,
-        PI_DELEGATE_WORKER_TOKEN: options.workerToken,
-        PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
-        PI_DELEGATE_WORKER_DEPTH: String(options.workerDepth),
-        PI_DELEGATE_MAX_DEPTH: String(options.maxDepth),
-        [ADVISOR_TIERS_ENV]: options.advisorTiers?.length ? JSON.stringify(options.advisorTiers) : undefined,
-      } } : {}),
+      env: startupEnv,
     }
   );
 
@@ -405,7 +423,7 @@ export function createRpcWorker(options: {
 
   const respondToUiRequest = (id: string, response: Record<string, unknown>, signal?: AbortSignal) => {
     if (signal?.aborted) return;
-    pendingDialogs.delete(id);
+    if (!pendingDialogs.delete(id)) return;
     try {
       send({ type: "extension_ui_response", id, ...response });
     } catch {
@@ -417,6 +435,27 @@ export function createRpcWorker(options: {
 
   const handleUiRequest = async (event: any, receivedAt: number) => {
     const isDialog = dialogMethods.has(event.method);
+    if (isParentBashRequest(event) && event.id && !disposed) {
+      const signal = dialogController.signal;
+      const respond = (value: string) => respondToUiRequest(event.id, { value }, signal);
+      try {
+        const payload = JSON.parse(event.title.slice(PARENT_BASH_PREFIX.length));
+        if (!options.parentBash || typeof payload?.command !== "string" || typeof payload?.environment !== "string" || !/^[a-f0-9]{64}$/.test(payload.environment) ||
+            !Array.isArray(event.options) || JSON.stringify(event.options) !== JSON.stringify(["allow", "deny", "unavailable"])) {
+          respond("unavailable");
+          return;
+        }
+        const value = await withInputStatus(options.reportInputStatus, `[${options.uiPrefix ?? "delegate worker"}] Bash approval`, () => options.parentBash!({
+          command: payload.command, environment: payload.environment, shellEnvironment: payload.shellEnvironment,
+          startupEnv: { ...startupEnv }, cwd: options.cwd,
+          worker: options.uiPrefix ?? "delegate worker", signal,
+        }));
+        respond(["allow", "deny", "unavailable"].includes(value) ? value : "unavailable");
+      } catch {
+        respond("unavailable");
+      }
+      return;
+    }
     if (!isDialog && options.dialogsOnly) return;
     const ui = options.ui;
     if (!event.id || !ui || disposed) {
@@ -565,7 +604,7 @@ export function createRpcWorker(options: {
       }
       const receivedAt = Date.now();
       const handleRequest = () => handleUiRequest(event, receivedAt);
-      if (dialogMethods.has(event.method) && options.uiDialogQueue) {
+      if (dialogMethods.has(event.method) && !isParentBashRequest(event) && options.uiDialogQueue) {
         void options.uiDialogQueue.enqueue(handleRequest, dialogController.signal);
       } else {
         void handleRequest();
@@ -738,6 +777,8 @@ export function createRpcWorker(options: {
       return new Promise<{ text: string; truncated: boolean }>((resolve, reject) => {
         const id = randomId("prompt");
         const abortHandler = () => {
+          dialogController.abort(new Error("Worker prompt aborted"));
+          for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
           try {
             send({ type: "abort" });
           } catch {
@@ -781,6 +822,8 @@ export function createRpcWorker(options: {
     },
 
     abort() {
+      dialogController.abort(new Error("Worker aborted"));
+      for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
       try {
         send({ type: "abort" });
       } catch {
