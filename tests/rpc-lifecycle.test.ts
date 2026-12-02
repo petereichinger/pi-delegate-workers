@@ -18,28 +18,6 @@ function fakeWorker(scenario: string, uiOptions: Record<string, unknown> = {}) {
   });
 }
 
-test("worker Bash permission requests use the parent callback, not an ordinary selector", { timeout: 5000 }, async () => {
-  const calls: unknown[] = [];
-  const worker = fakeWorker("parent-bash", {
-    uiPrefix: "w3", ui: { select: () => assert.fail("Protocol request must not be shown") },
-    parentBash: async ({ command, environment, shellEnvironment, cwd, worker, startupEnv, signal }: Parameters<NonNullable<Parameters<typeof createRpcWorker>[0]["parentBash"]>>[0]) => {
-      calls.push({ command, environment, shellEnvironment, cwd, worker });
-      assert.equal(startupEnv.PI_TOOL_GUARD_PARENT_BASH_V1, "1");
-      assert.equal(signal.aborted, false);
-      return "allow";
-    },
-  });
-  const incompatible = fakeWorker("unavailable-parent-bash");
-  try {
-    assert.equal((await worker.prompt("start")).text, "allow");
-    assert.equal((await incompatible.prompt("start")).text, "unavailable");
-    assert.deepEqual(calls, [{ command: "tool inspect", environment: "a".repeat(64), shellEnvironment: { PATH: "/bin" }, cwd: process.cwd(), worker: "w3" }]);
-  } finally {
-    worker.dispose();
-    incompatible.dispose();
-  }
-});
-
 test("real RPC stream handles two prompts, malformed records, usage, and text limits", { timeout: 5000 }, async () => {
   const worker = fakeWorker("normal");
   try {
@@ -512,8 +490,6 @@ test("disposing a worker dismisses its open dialog and releases the shared queue
 });
 
 test("nested workers inherit coordinator identity, but depth-two workers cannot delegate", { timeout: 5000 }, async () => {
-  const previousGuard = process.env.PI_DELEGATE_TOOL_GUARD;
-  process.env.PI_DELEGATE_TOOL_GUARD = "0";
   const launches: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
   const spawnWorker = (_bin: string, args: string[], options: { cwd: string; stdio: ["pipe", "pipe", "pipe"]; env?: NodeJS.ProcessEnv }) => {
     launches.push({ args, env: options.env });
@@ -538,8 +514,6 @@ test("nested workers inherit coordinator identity, but depth-two workers cannot 
   } finally {
     parent.dispose();
     child.dispose();
-    if (previousGuard === undefined) delete process.env.PI_DELEGATE_TOOL_GUARD;
-    else process.env.PI_DELEGATE_TOOL_GUARD = previousGuard;
   }
 });
 

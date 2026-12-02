@@ -2,13 +2,12 @@
 
 A local pi package that adds a `delegate_tasks` tool for model-directed delegation.
 
-The agent decides what to delegate from normal prompts. Work that needs reasoning runs in `pi --mode rpc` workers and returns compact summaries. Shell commands run directly in the current working directory without starting Pi or using a model. Both kinds of work can run in parallel, either blocking or in the background.
+The agent decides what to delegate from normal prompts. Tasks run in `pi --mode rpc` workers and return compact summaries. Workers can run in parallel, either blocking or in the background.
 
 ## What it does
 
 - `delegate_tasks` with parent-agent-selected `fast`, `balanced`, or `deep` profiles
-- background jobs return IDs immediately after authorization and report results separately as they finish; `delegate_wait` collects their results when needed
-- direct Bash and PowerShell commands authorized by `pi-tool-guard`
+- background jobs return IDs immediately and report results separately as they finish; `delegate_wait` collects their results when needed
 - `delegate_cancel`, `delegate_pause`, and `delegate_resume` for main-agent job control; `/cancel-worker 13` also cancels the job shown as `w13` in the live widget
 - optional deadlines starting when a job launches; jobs have no timeout by default
 - session-wide coordinator queues jobs across overlapping calls and limits concurrent execution
@@ -148,27 +147,22 @@ Named model sets are deeply merged across scopes. Arrays replace inherited array
 
 Use a normal prompt, for example: “Run `yarn testBlabla` in the background while you review the config change.” There is no launch command. Use the live widget to see which jobs are queued or running and `/cancel-worker <id>` to stop one.
 
-Direct commands require [`pi-tool-guard`](https://github.com/petereichinger/pi-tool-guard) v0.15.0 or later. For local testing, load both checkouts with `pi -e /path/to/pi-delegate-workers -e /path/to/pi-tool-guard`. If the guard is missing or does not respond, command delegation is disabled; agent delegation still works.
-
 ## Tool usage
 
-The agent calls `delegate_tasks` with structured agent tasks, direct commands, or both. It waits for results unless it selects `"mode": "background"`. For example:
+The agent calls `delegate_tasks` with structured agent tasks. It waits for results unless it selects `"mode": "background"`. For example:
 
 ```json
 {
   "mode": "background",
-  "commands": [{ "command": "yarn testBlabla", "shell": "bash", "timeoutMs": 300000 }],
   "tasks": [{ "task": "Review the config change without editing files", "profile": "fast" }]
 }
 ```
 
-- Commands default to Bash. Use `"shell": "powershell"` on Windows if that tool is available. The tool guard checks each command before the batch is queued. A required approval can pause submission, but not the background run.
-- Commands use the local shell backend, with bounded combined stdout/stderr and an exit code. Agent jobs and command jobs share the same concurrency limits. A command job does not use a worker profile or `sharedContext`.
 - Background jobs survive cancellation of the parent turn. Switching sessions, reloading, or exiting cancels them. Each job posts a status notification immediately. Its result enters the originating session when Pi can append it without interrupting an active turn. Completion does not start a new model turn. Background agent usage is recorded with its result, not added to Pi’s built-in usage totals.
 - Background agents can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue with blocking worker dialogs. Other worker UI requests are not forwarded in background mode. Background agents cannot delegate further.
-- In Pi’s terminal UI, finished Bash and PowerShell jobs show one line each with status, exit code, duration, and an output preview. Agent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
+- In Pi’s terminal UI, agent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
 
-A blocking agent-only batch can use the existing form:
+A blocking batch can use this form:
 
 ```json
 {
@@ -220,7 +214,7 @@ Both parent and worker consultations send the question and bounded recent text f
 
 ### Query job status
 
-The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot immediately; it does not wait for workers. It covers direct agent and shell jobs, not nested workers. The snapshot includes the job ID, state, a short label, and progress or the worker tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
+The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot immediately; it does not wait for workers. It covers direct agent jobs, not nested workers. The snapshot includes the job ID, state, a short label, and progress or the worker tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
 
 Lookup by ID also covers the last 50 finished jobs in the current session. Session switches and reloads clear this history. A missing ID does not imply the job is still running.
 
@@ -228,8 +222,8 @@ Lookup by ID also covers the last 50 finished jobs in the current session. Sessi
 
 The main agent can call these top-level tools with a direct job ID, for example `{ "id": "w3" }`:
 
-- `delegate_cancel` permanently cancels a queued or running agent or command job. It also cancels a job that is pausing, paused, or waiting to resume. Cancelling a parent also cancels its descendants. `/cancel-worker <id>` uses the same cancellation path.
-- `delegate_pause` interrupts a running top-level background agent job and returns `pausing`. It does not support commands, nested jobs, or queued jobs. The job becomes `paused` only after the interrupted turn settles and its active slot is released.
+- `delegate_cancel` permanently cancels a queued or running agent job. It also cancels a job that is pausing, paused, or waiting to resume. Cancelling a parent also cancels its descendants. `/cancel-worker <id>` uses the same cancellation path.
+- `delegate_pause` interrupts a running top-level background agent job and returns `pausing`. It does not support nested jobs or queued jobs. The job becomes `paused` only after the interrupted turn settles and its active slot is released.
 - `delegate_resume` resumes a paused job and returns `resuming` while it waits for an active slot. It starts a new turn in the same worker process and session, with the same job ID. It does not resume an interrupted tool call or undo its side effects.
 
 Repeated valid requests return the current state without repeating the action. Unsupported, finished, and unknown jobs are distinguished from accepted requests. Use `delegate_status` or the live widget to check the state.
@@ -248,14 +242,11 @@ Use `{ "ids": ["w1", "w3"] }` to wait for only those jobs, including jobs that a
 
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
 - `PI_DELEGATE_TOOLS` — comma-separated worker tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible worker consultations.
-- `PI_DELEGATE_MAX_WORKERS` — maximum total agent tasks and command jobs per batch (default: `5`)
+- `PI_DELEGATE_MAX_WORKERS` — maximum agent tasks per batch (default: `5`)
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including workers that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
 - `PI_DELEGATE_MAX_DEPTH` — maximum delegation depth: `2` (default; allow one nested level) or `1` (disable nesting)
 - `PI_DELEGATE_EXTRA_ARGS` — additional worker CLI arguments
-- `PI_DELEGATE_TOOL_GUARD` — tool-guard auto-loading mode; set `0`/`false` to disable or `1`/`required` to force
-- `PI_DELEGATE_TOOL_GUARD_EXTENSION` — explicit tool-guard extension source/path
-- `PI_DELEGATE_TOOL_GUARD_ISOLATE` — set to `1`/`true` to add `--no-extensions` when explicitly loading tool-guard (default: off); enabling isolation also disables other discovered worker extensions, including custom model providers
 - `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH` — internal: inherited by workers to use the parent's coordinator; do not set them manually
 
 When a resolved profile controls the model or thinking level, conflicting `--provider`, `--model`, and `--thinking` entries are removed from `PI_DELEGATE_EXTRA_ARGS`. When a task specifies `tools`, conflicting `--tools` entries are also removed so extra arguments cannot widen its subset. Other extra arguments remain.
@@ -270,6 +261,4 @@ When a resolved profile controls the model or thinking level, conflicting `--pro
 - The parent extension captures at most the first 32,768 characters of investigation assistant text and 16,384 characters of synthesis assistant text. Clipped fallback or synthesis reports are marked. This does not limit the worker's conversation context or tool results.
 - The live parent widget keeps each worker's assigned goal and ID visible on a stable line while RPC events update a separate current-activity line. Streamed text updates are throttled to at most one widget refresh per second; state changes refresh immediately. Use `/cancel-worker <id>` to stop one worker without stopping the others.
 - Worker extension UI requests are proxied to the parent UI and parallel dialogs are queued. Disposing a worker dismisses its open dialog and skips its queued dialogs. While a proxied dialog is open, the parent emits `herdr:blocked` so the authoritative TUI integration reports that it is waiting for input.
-- With compatible Tool Guard, a direct RPC worker's pending Bash approvals use the parent terminal's full approval UI. The parent shows the worker ID, queues the request with its own approvals, and returns the decision without running the command. Session rules created in that UI are saved in the parent session. Nested workers and incompatible parents still use standard RPC dialogs. `PI_TOOL_GUARD_PARENT_BASH_V1` is an internal capability flag; do not set it manually.
-- Tool-guard is reused from a parent extension argument or an adjacent `pi-tool-guard` checkout when available. Worker extension discovery stays enabled by default so extension-provided models remain available; set `PI_DELEGATE_TOOL_GUARD_ISOLATE=1` only when duplicate guard discovery is a problem. Isolation or `--no-extensions` also disables the built-in `codemode` and `tool_search` extensions. To retain them, add `-e builtin:codemode -e builtin:tool-search` to `PI_DELEGATE_EXTRA_ARGS`.
 - For read-only tasks, select `"tools": ["read", "codemode", "tool_search"]` when allowed and instruct the worker not to make changes through scripts, shell commands, or discovered tools. Tool selection is not a read-only sandbox; `bash` permits writes. To allow `grep`, `find`, or `ls`, include them in `PI_DELEGATE_TOOLS` first. A reading and search configuration can use `PI_DELEGATE_TOOLS=read,grep,find,ls,codemode,tool_search`; enforce strict read-only access with permissions or a sandbox.

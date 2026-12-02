@@ -106,9 +106,10 @@ test("read-only guidance keeps codemode and tool_search without claiming tool su
 });
 
 test("nesting is enabled at depth one by default, disabled at depth two or with max depth one", () => {
-  const names = ["PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_TOKEN", "PI_DELEGATE_WORKER_DEPTH", "PI_DELEGATE_MAX_DEPTH"] as const;
+  const names = ["PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_TOKEN", "PI_DELEGATE_WORKER_DEPTH", "PI_DELEGATE_MAX_DEPTH", "PI_DELEGATE_ADVISOR_TIERS"] as const;
   const previous = names.map((name) => process.env[name]);
   try {
+    delete process.env.PI_DELEGATE_ADVISOR_TIERS;
     process.env.PI_DELEGATE_COORDINATOR_ENDPOINT = "inherited-endpoint";
     process.env.PI_DELEGATE_WORKER_TOKEN = "worker-token";
     delete process.env.PI_DELEGATE_MAX_DEPTH;
@@ -150,15 +151,14 @@ test("delegate_tasks accepts structured tasks without a legacy string adapter", 
 test("delegate_tasks validates optional string enums", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { parameters } = registeredTool();
-    const { tasks, commands, mode } = parameters.properties;
-    for (const schema of [tasks.items.properties.profile, commands.items.properties.shell, mode]) {
+    const { tasks, mode } = parameters.properties;
+    assert.equal(parameters.properties.commands, undefined);
+    for (const schema of [tasks.items.properties.profile, mode]) {
       assert.equal(schema.type, "string");
       assert.ok(Array.isArray(schema.enum));
     }
     assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "fast" }], mode: "background" }), true);
-    assert.equal(Check(parameters, { commands: [{ command: ":", shell: "bash" }] }), true);
     assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "unknown" }] }), false);
-    assert.equal(Check(parameters, { commands: [{ command: ":", shell: "unknown" }] }), false);
     assert.equal(Check(parameters, { tasks: [{ task: "inspect" }], mode: "unknown" }), false);
   });
 });

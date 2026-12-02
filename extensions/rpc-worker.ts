@@ -1,6 +1,4 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Usage } from "@earendil-works/pi-ai";
 import { ADVISOR_TIERS_ENV } from "./advisor.ts";
@@ -229,49 +227,6 @@ function splitExtraArgs(value: string | undefined): string[] {
   }) ?? [];
 }
 
-function findToolGuardExtensionArg(args: string[]): string | undefined {
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index]!;
-    if ((arg === "-e" || arg === "--extension") && args[index + 1]?.includes("pi-tool-guard")) return args[index + 1];
-    if (arg.startsWith("--extension=") && arg.includes("pi-tool-guard")) return arg.slice("--extension=".length);
-  }
-  return undefined;
-}
-
-function hasToolGuardExtensionArg(args: string[]): boolean {
-  return Boolean(findToolGuardExtensionArg(args));
-}
-
-function hasNoExtensionsArg(args: string[]): boolean {
-  return args.includes("--no-extensions");
-}
-
-function isDisabled(value: string | undefined): boolean {
-  return ["0", "false", "no", "off", "disabled"].includes(value?.trim().toLowerCase() ?? "");
-}
-
-function isEnabled(value: string | undefined): boolean {
-  return ["1", "true", "yes", "on", "enabled"].includes(value?.trim().toLowerCase() ?? "");
-}
-
-function resolveToolGuardExtension(): string | undefined {
-  const mode = process.env.PI_DELEGATE_TOOL_GUARD?.trim().toLowerCase();
-  if (isDisabled(mode)) return undefined;
-
-  const explicit = process.env.PI_DELEGATE_TOOL_GUARD_EXTENSION?.trim();
-  if (explicit) return explicit;
-
-  const parentCliExtension = findToolGuardExtensionArg(process.argv.slice(2));
-  if (parentCliExtension) return parentCliExtension;
-
-  const extensionDir = dirname(fileURLToPath(import.meta.url));
-  const sibling = resolve(extensionDir, "..", "..", "pi-tool-guard");
-  if (existsSync(resolve(sibling, "package.json"))) return sibling;
-
-  if (["1", "true", "yes", "on", "required"].includes(mode ?? "")) return "pi-tool-guard";
-  return undefined;
-}
-
 export type WorkerRoutingOptions = {
   model?: string | null;
   thinkingLevel?: ThinkingLevel | null;
@@ -313,13 +268,6 @@ export function buildWorkerArgs(
 
   const args = ["--mode", "rpc", "--no-session", "--tools", tools.join(",")];
   if (routing.nestedDelegation || routing.consultation) args.push("--extension", fileURLToPath(new URL("./index.ts", import.meta.url)));
-  const toolGuardExtension = resolveToolGuardExtension();
-  if (toolGuardExtension && isEnabled(process.env.PI_DELEGATE_TOOL_GUARD_ISOLATE) && !hasNoExtensionsArg(extraArgs)) {
-    args.push("--no-extensions");
-  }
-  if (toolGuardExtension && !hasToolGuardExtensionArg(extraArgs)) {
-    args.push("--extension", toolGuardExtension);
-  }
   args.push(...extraArgs);
   if (typeof routing.model === "string") {
     args.push("--model", routing.model);
@@ -329,20 +277,6 @@ export function buildWorkerArgs(
   }
   return args;
 }
-
-export type ParentBashRequest = {
-  command: string;
-  environment: string;
-  shellEnvironment: unknown;
-  startupEnv: NodeJS.ProcessEnv;
-  cwd: string;
-  worker: string;
-  signal: AbortSignal;
-};
-export type ParentBashCallback = (request: ParentBashRequest) => Promise<"allow" | "deny" | "unavailable">;
-const PARENT_BASH_PREFIX = "tool-guard:parent-bash:v1\n";
-const isParentBashRequest = (event: RpcEvent) => event.method === "select" &&
-  typeof event.title === "string" && event.title.startsWith(PARENT_BASH_PREFIX);
 
 export function createRpcWorker(options: {
   cwd: string;
@@ -361,7 +295,6 @@ export function createRpcWorker(options: {
   uiDialogQueue?: RpcUiDialogQueue;
   dialogsOnly?: boolean;
   reportInputStatus?: (active: boolean, label?: string) => void;
-  parentBash?: ParentBashCallback;
   spawnWorker?: (
     bin: string,
     args: string[],
@@ -369,17 +302,6 @@ export function createRpcWorker(options: {
   ) => ChildProcessWithoutNullStreams;
 }): RpcWorker {
   const bin = process.env.PI_DELEGATE_PI_BIN || "pi";
-  const startupEnv = { ...process.env };
-  delete startupEnv.PI_TOOL_GUARD_PARENT_BASH_V1;
-  if (options.parentBash) startupEnv.PI_TOOL_GUARD_PARENT_BASH_V1 = "1";
-  if (options.coordinatorEndpoint) Object.assign(startupEnv, {
-    PI_DELEGATE_COORDINATOR_ENDPOINT: options.coordinatorEndpoint,
-    PI_DELEGATE_WORKER_TOKEN: options.workerToken,
-    PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
-    PI_DELEGATE_WORKER_DEPTH: String(options.workerDepth),
-    PI_DELEGATE_MAX_DEPTH: String(options.maxDepth),
-    [ADVISOR_TIERS_ENV]: options.advisorTiers?.length ? JSON.stringify(options.advisorTiers) : undefined,
-  });
   const proc = (options.spawnWorker ?? spawn)(
     bin,
     buildWorkerArgs(options.tools, {
@@ -392,7 +314,15 @@ export function createRpcWorker(options: {
     {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      env: startupEnv,
+      ...(options.coordinatorEndpoint ? { env: {
+        ...process.env,
+        PI_DELEGATE_COORDINATOR_ENDPOINT: options.coordinatorEndpoint,
+        PI_DELEGATE_WORKER_TOKEN: options.workerToken,
+        PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
+        PI_DELEGATE_WORKER_DEPTH: String(options.workerDepth),
+        PI_DELEGATE_MAX_DEPTH: String(options.maxDepth),
+        [ADVISOR_TIERS_ENV]: options.advisorTiers?.length ? JSON.stringify(options.advisorTiers) : undefined,
+      } } : {}),
     }
   );
 
@@ -423,7 +353,7 @@ export function createRpcWorker(options: {
 
   const respondToUiRequest = (id: string, response: Record<string, unknown>, signal?: AbortSignal) => {
     if (signal?.aborted) return;
-    if (!pendingDialogs.delete(id)) return;
+    pendingDialogs.delete(id);
     try {
       send({ type: "extension_ui_response", id, ...response });
     } catch {
@@ -435,27 +365,6 @@ export function createRpcWorker(options: {
 
   const handleUiRequest = async (event: any, receivedAt: number) => {
     const isDialog = dialogMethods.has(event.method);
-    if (isParentBashRequest(event) && event.id && !disposed) {
-      const signal = dialogController.signal;
-      const respond = (value: string) => respondToUiRequest(event.id, { value }, signal);
-      try {
-        const payload = JSON.parse(event.title.slice(PARENT_BASH_PREFIX.length));
-        if (!options.parentBash || typeof payload?.command !== "string" || typeof payload?.environment !== "string" || !/^[a-f0-9]{64}$/.test(payload.environment) ||
-            !Array.isArray(event.options) || JSON.stringify(event.options) !== JSON.stringify(["allow", "deny", "unavailable"])) {
-          respond("unavailable");
-          return;
-        }
-        const value = await withInputStatus(options.reportInputStatus, `[${options.uiPrefix ?? "delegate worker"}] Bash approval`, () => options.parentBash!({
-          command: payload.command, environment: payload.environment, shellEnvironment: payload.shellEnvironment,
-          startupEnv: { ...startupEnv }, cwd: options.cwd,
-          worker: options.uiPrefix ?? "delegate worker", signal,
-        }));
-        respond(["allow", "deny", "unavailable"].includes(value) ? value : "unavailable");
-      } catch {
-        respond("unavailable");
-      }
-      return;
-    }
     if (!isDialog && options.dialogsOnly) return;
     const ui = options.ui;
     if (!event.id || !ui || disposed) {
@@ -604,7 +513,7 @@ export function createRpcWorker(options: {
       }
       const receivedAt = Date.now();
       const handleRequest = () => handleUiRequest(event, receivedAt);
-      if (dialogMethods.has(event.method) && !isParentBashRequest(event) && options.uiDialogQueue) {
+      if (dialogMethods.has(event.method) && options.uiDialogQueue) {
         void options.uiDialogQueue.enqueue(handleRequest, dialogController.signal);
       } else {
         void handleRequest();
@@ -777,8 +686,6 @@ export function createRpcWorker(options: {
       return new Promise<{ text: string; truncated: boolean }>((resolve, reject) => {
         const id = randomId("prompt");
         const abortHandler = () => {
-          dialogController.abort(new Error("Worker prompt aborted"));
-          for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
           try {
             send({ type: "abort" });
           } catch {
@@ -822,8 +729,6 @@ export function createRpcWorker(options: {
     },
 
     abort() {
-      dialogController.abort(new Error("Worker aborted"));
-      for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
       try {
         send({ type: "abort" });
       } catch {

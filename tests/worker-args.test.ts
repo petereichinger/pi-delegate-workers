@@ -23,7 +23,6 @@ function withEnvironment(values: Record<string, string | undefined>, run: () => 
 test("adds routed model and thinking CLI arguments", () => {
   withEnvironment(
     {
-      PI_DELEGATE_TOOL_GUARD: "0",
       PI_DELEGATE_EXTRA_ARGS: "--offline",
     },
     () => {
@@ -52,7 +51,6 @@ test("adds routed model and thinking CLI arguments", () => {
 test("routed values replace conflicting extra arguments", () => {
   withEnvironment(
     {
-      PI_DELEGATE_TOOL_GUARD: "0",
       PI_DELEGATE_EXTRA_ARGS:
         "--provider old --model old/model --thinking high --offline",
     },
@@ -78,7 +76,6 @@ test("routed values replace conflicting extra arguments", () => {
 test("explicit task tools cannot be overridden by extra CLI arguments", () => {
   withEnvironment(
     {
-      PI_DELEGATE_TOOL_GUARD: "0",
       PI_DELEGATE_EXTRA_ARGS: "--tools=write,bash --offline --tools edit -t write,bash",
     },
     () => {
@@ -95,7 +92,6 @@ test("explicit task tools cannot be overridden by extra CLI arguments", () => {
 
 test("nested delegation explicitly loads the extension and prevents extra tools from replacing it", () => {
   withEnvironment({
-    PI_DELEGATE_TOOL_GUARD: "0",
     PI_DELEGATE_EXTRA_ARGS: "--tools=read --offline",
   }, () => {
     const args = buildWorkerArgs(["read", "delegate_tasks"], { nestedDelegation: true });
@@ -107,39 +103,9 @@ test("nested delegation explicitly loads the extension and prevents extra tools 
   });
 });
 
-test("keeps extension discovery enabled unless tool-guard isolation is explicit", () => {
-  withEnvironment(
-    {
-      PI_DELEGATE_TOOL_GUARD: "1",
-      PI_DELEGATE_TOOL_GUARD_EXTENSION: "/tmp/pi-tool-guard",
-      PI_DELEGATE_TOOL_GUARD_ISOLATE: undefined,
-      PI_DELEGATE_EXTRA_ARGS: undefined,
-    },
-    () => {
-      const normalArgs = buildWorkerArgs(["read"], { model: "custom/model" });
-      assert.equal(normalArgs.includes("--no-extensions"), false);
-      assert.equal(normalArgs.includes("--extension"), true);
-    },
-  );
-
-  withEnvironment(
-    {
-      PI_DELEGATE_TOOL_GUARD: "1",
-      PI_DELEGATE_TOOL_GUARD_EXTENSION: "/tmp/pi-tool-guard",
-      PI_DELEGATE_TOOL_GUARD_ISOLATE: "1",
-      PI_DELEGATE_EXTRA_ARGS: undefined,
-    },
-    () => {
-      const isolatedArgs = buildWorkerArgs(["read"], { model: "custom/model" });
-      assert.equal(isolatedArgs.includes("--no-extensions"), true);
-    },
-  );
-});
-
 test("null explicitly clears extra model and thinking arguments", () => {
   withEnvironment(
     {
-      PI_DELEGATE_TOOL_GUARD: "0",
       PI_DELEGATE_EXTRA_ARGS: "--model old/model --thinking high --offline",
     },
     () => {
