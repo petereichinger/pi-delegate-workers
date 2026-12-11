@@ -20,7 +20,7 @@ import delegateWorkersExtension from "../extensions/index.ts";
 
 function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   const cwd = mkdtempSync(join(tmpdir(), "pi-delegate-background-"));
-  const env = ["PI_CODING_AGENT_DIR", "PI_DELEGATE_PI_BIN", "PI_DELEGATE_MAX_ACTIVE_WORKERS", "PI_DELEGATE_MAX_LIVE_WORKERS", "PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_DEPTH"];
+  const env = ["PI_CODING_AGENT_DIR", "PI_DELEGATE_PI_BIN", "PI_DELEGATE_MAX_ACTIVE_WORKERS", "PI_DELEGATE_MAX_LIVE_WORKERS", "PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_DEPTH", "TEST_WORKER_EXTENSION"];
   const previous = env.map((key) => process.env[key]);
   for (const key of env) delete process.env[key];
   process.env.PI_CODING_AGENT_DIR = join(cwd, "agent");
@@ -28,6 +28,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   if (fakeRpc) {
     copyFileSync(fileURLToPath(new URL("./fixtures/pause-rpc-worker.mjs", import.meta.url)), process.env.PI_DELEGATE_PI_BIN);
     chmodSync(process.env.PI_DELEGATE_PI_BIN, 0o755);
+    process.env.TEST_WORKER_EXTENSION = new URL("../extensions/index.ts", import.meta.url).href;
   }
   process.env.PI_DELEGATE_MAX_ACTIVE_WORKERS = fakeRpc ? "1" : "2";
   process.env.PI_DELEGATE_MAX_LIVE_WORKERS = "3";
@@ -36,14 +37,15 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   const commands = new Map<string, { handler: (args: string, ctx: ExtensionToolContext) => Promise<void> }>();
   const messages: Array<{
     customType: string; display: boolean; content: string;
-    details: { id: string; status: string }; options: { triggerTurn: boolean };
+    details: { id?: string; status?: string; events?: Array<{ id: string; jobId: string; kind: string; message: string }> }; options: { triggerTurn: boolean; deliverAs?: string };
   }> = [];
   const renderers = new Map<string, MessageRenderer>();
   const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text } as Theme;
   const notifications: string[] = [];
   const usageRecords: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
+  let idle = true;
   const ctx = {
-    cwd, hasUI: true,
+    cwd, hasUI: true, isIdle: () => idle,
     tools: [{ name: "bash" }, ...(process.platform === "win32" ? [{ name: "powershell" }] : [])],
     ui: { theme, setWidget: () => {}, notify: (message: string) => notifications.push(message) },
   } as unknown as ExtensionToolContext;
@@ -54,6 +56,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   let statusTool: Pick<typeof tool, "execute">;
   let waitTool: Pick<typeof tool, "execute">;
   const controls = new Map<string, Pick<typeof tool, "execute">>();
+  const communication = new Map<string, Pick<typeof tool, "execute">>();
   delegateWorkersExtension({
     events,
     getSettings: () => settings,
@@ -63,6 +66,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
       if (definition.name === "delegate_tasks") tool = definition;
       if (definition.name === "delegate_status") statusTool = definition;
       if (definition.name === "delegate_wait") waitTool = definition;
+      if (["delegate_reply", "delegate_steer"].includes(definition.name)) communication.set(definition.name, definition);
       if (["delegate_pause", "delegate_resume", "delegate_cancel"].includes(definition.name)) controls.set(definition.name, definition);
     },
     registerMessageRenderer: (name: string, renderer: MessageRenderer) => renderers.set(name, renderer),
@@ -81,10 +85,12 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   });
   return {
     cwd, messages, notifications, usageRecords, stop,
+    setIdle: (value: boolean) => { idle = value; },
+    reply: (questionId: string, message: string) => communication.get("delegate_reply")!.execute("reply-call", { questionId, message }, undefined, undefined, ctx),
     settle: (aborted: boolean) => handlers.get("agent_settled")!({ type: "agent_settled", aborted }, ctx),
     start: () => handlers.get("session_start")!({ type: "session_start" }, ctx),
     status: (id?: string) => statusTool.execute("status-call", id === undefined ? {} : { id }, undefined, undefined, ctx),
-    wait: (ids?: string[], signal?: AbortSignal, until?: "any" | "all") => waitTool.execute("wait-call", { ...(ids === undefined ? {} : { ids }), ...(until === undefined ? {} : { until }) }, signal, undefined, ctx),
+    wait: (ids?: string[], signal?: AbortSignal, until?: "any" | "all" | "event") => waitTool.execute("wait-call", { ...(ids === undefined ? {} : { ids }), ...(until === undefined ? {} : { until }) }, signal, undefined, ctx),
     control: (name: "pause" | "resume" | "cancel", id: string) => {
       const registered = controls.get(`delegate_${name}`);
       assert.ok(registered, `delegate_${name} must be registered`);
@@ -115,6 +121,44 @@ test("one submission can queue more than five tasks", async (t) => {
   assert.deepEqual((await r.wait(details.ids)).details.ids, details.ids);
 });
 
+test("a required question interrupts a wait and a reply resumes the same worker", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  writeFileSync(join(r.cwd, "ask-parent"), "");
+  await r.execute({ tasks: [{ task: "ask before finishing" }] });
+  const question = await r.wait(["w1"]);
+  assert.match(question.content[0].text, /Which fixture/);
+  const { id } = question.details.events[0];
+  assert.equal((await r.status("w1")).details.jobs[0]?.status, "waiting for reply");
+  assert.equal(r.messages.length, 0);
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  await r.execute({ tasks: [{ task: "parallel check" }] });
+  assert.match((await r.wait(["w2"])).content[0].text, /status: ok/);
+  assert.equal((await r.reply(id, "the existing fixture")).details.status, "answered");
+  await assert.rejects(r.reply(id, "duplicate"), /no longer open/);
+  const result = await r.wait(["w1"], undefined, "event");
+  assert.equal(result.details.events[0]?.kind, "completed");
+  assert.match(readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8"), /the existing fixture/);
+  assert.equal(r.messages.length, 0);
+});
+
+test("questions push to an active parent and wake an idle parent", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  for (const idle of [true, false]) {
+    await t.test(idle ? "idle" : "active", async (t) => {
+      const r = runtime(t, {}, true);
+      r.setIdle(idle);
+      writeFileSync(join(r.cwd, "ask-parent"), "");
+      await r.execute({ tasks: [{ task: "ask before finishing" }] });
+      await until(() => r.messages.length === 1);
+      assert.equal(r.messages[0]?.options.triggerTurn, true);
+      assert.equal(r.messages[0]?.options.deliverAs, "steer");
+      const question = r.messages[0]?.details.events?.[0];
+      assert.equal(question?.kind, "question");
+      assert.equal((await r.reply(question.id, "fixture")).details.status, "answered");
+      assert.match((await r.wait(["w1"])).content[0].text, /status: ok/);
+    });
+  }
+});
+
 test("background usage is recorded at completion and not again on wait", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   writeFileSync(join(r.cwd, "release-workers"), "");
@@ -124,6 +168,7 @@ test("background usage is recorded at completion and not again on wait", { skip:
   assert.equal(r.usageRecords[0]?.note, "w1");
   assert.equal(r.usageRecords[0]?.usage.totalTokens, 14);
   assert.equal(r.usageRecords[0]?.usage.cost.total, 0.06);
+  assert.equal(r.messages[0]?.options.triggerTurn, true);
   assert.equal((await r.wait()).usage, undefined);
   assert.equal((await r.wait(["w1"])).usage, undefined);
   assert.equal(r.usageRecords.length, 1);
@@ -155,6 +200,7 @@ test("aborting the parent run cancels background jobs, including paused and queu
   await r.settle(true);
   await until(() => r.messages.length === 2);
   assert.deepEqual(r.messages.map((message) => message.details.status), ["cancelled", "cancelled"]);
+  assert.ok(r.messages.every((message) => !message.options.triggerTurn));
   assert.equal(r.usageRecords.length, 0);
 });
 
@@ -198,8 +244,7 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
   const firstPrompts = records().filter((record) => record.pid === firstPid && record.type === "prompt");
   assert.ok(firstPrompts.length >= 2);
   assert.match(firstPrompts[1]!.message ?? "", /partial evidence/i);
-  await until(() => r.messages.length === 2);
-  assert.equal(r.messages.filter((message) => message.details.id === "w1").length, 1);
+  assert.equal(r.messages.length, 0);
   assert.equal(await status("w1"), "ok");
 });
 
@@ -244,8 +289,8 @@ test("wait any returns completed jobs and leaves eligible jobs pending", { skip:
   controller.abort();
   await cancelledWait;
   writeFileSync(join(r.cwd, "release-workers"), "");
-  await until(() => r.messages.length === 2);
-  const remaining = await r.wait(undefined, undefined, "any");
+  await until(() => r.messages.length === 1);
+  const remaining = await r.wait(["w2"], undefined, "any");
   assert.deepEqual(remaining.details.ids, ["w2"]);
   assert.deepEqual((await r.wait()).details.ids, []);
 });

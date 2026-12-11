@@ -48,6 +48,7 @@ export class RpcPromptInterruptedError extends RpcPromptError {
 export type RpcWorker = {
   readonly closed: AbortSignal;
   interrupt(): Promise<{ text: string; truncated: boolean }>;
+  steer(message: string, signal?: AbortSignal): Promise<"queued" | "handled">;
   prompt(
     message: string,
     options?: { onEvent?: (event: RpcEvent) => void; signal?: AbortSignal; maxTextChars?: number }
@@ -131,6 +132,7 @@ type ActivePrompt = {
   maxTextChars: number;
   assistantFailure?: string;
   disposition?: string;
+  steeringDisabled?: boolean;
   onEvent?: (event: RpcEvent) => void;
   resolve: (value: { text: string; truncated: boolean }) => void;
   reject: (error: Error) => void;
@@ -292,6 +294,7 @@ export function createRpcWorker(options: {
   ui?: RpcUi;
   uiPrefix?: string;
   onDelegateWidget?: (lines?: string[]) => void;
+  onSteeringCleared?: (count: number) => void;
   uiDialogQueue?: RpcUiDialogQueue;
   dialogsOnly?: boolean;
   reportInputStatus?: (active: boolean, label?: string) => void;
@@ -346,6 +349,15 @@ export function createRpcWorker(options: {
   let activePrompt: ActivePrompt | undefined;
   let usage = emptyUsage();
   const pendingDialogs = new Set<string>();
+  const pendingSteers = new Map<string, { resolve: (value: "queued" | "handled") => void; reject: (error: Error) => void; cleanup: () => void }>();
+
+  function rejectSteers(error: Error) {
+    for (const [id, pending] of pendingSteers) {
+      pendingSteers.delete(id);
+      pending.cleanup();
+      pending.reject(error);
+    }
+  }
 
   proc.stderr.on("data", (chunk) => {
     stderr = appendStderr(stderr, chunk.toString("utf8"));
@@ -448,6 +460,7 @@ export function createRpcWorker(options: {
 
   function rejectActivePrompt(message: string) {
     if (!activePrompt) return;
+    rejectSteers(new Error(message));
     const { text, truncated, reject, cleanup } = activePrompt;
     cleanup();
     activePrompt = undefined;
@@ -466,6 +479,7 @@ export function createRpcWorker(options: {
     disposed = true;
     dialogController.abort(error);
     closedController.abort(error);
+    rejectSteers(error);
     failInterruption(error);
     rejectActivePrompt(error.message);
   }
@@ -526,6 +540,8 @@ export function createRpcWorker(options: {
       try {
         if (event.type === "response" && event.id === current.clearId) {
           if (!event.success) throw new Error(event.error || "Worker clear_queue failed");
+          const count = Array.isArray(event.data?.steering) ? event.data.steering.length : 0;
+          if (count) options.onSteeringCleared?.(count);
           sendInterruptAbort(current);
         } else if (event.type === "response" && current.abortId !== undefined && event.id === current.abortId) {
           if (!event.success) throw new Error(event.error || "Worker abort failed");
@@ -557,6 +573,19 @@ export function createRpcWorker(options: {
     if (!activePrompt) {
       finishInterruption();
       return;
+    }
+
+    if (event.type === "response" && event.id === activePrompt.id && event.success && !interruption) {
+      activePrompt.disposition = event.data?.disposition;
+    }
+    if (event.type === "response" && pendingSteers.has(event.id)) {
+      const pending = pendingSteers.get(event.id)!;
+      pendingSteers.delete(event.id);
+      pending.cleanup();
+      const disposition = event.data?.disposition;
+      if (!event.success) pending.reject(new Error(event.error || "Worker steer failed"));
+      else if (disposition === "queued" || disposition === "handled") pending.resolve(disposition);
+      else pending.reject(new Error("Worker returned an unknown steer disposition"));
     }
 
     activePrompt.onEvent?.(event);
@@ -592,10 +621,6 @@ export function createRpcWorker(options: {
         : undefined;
     }
 
-    if (event.type === "response" && event.id === activePrompt.id && event.success && !interruption) {
-      activePrompt.disposition = event.data?.disposition;
-    }
-
     if (interruption) {
       finishInterruption();
       return;
@@ -614,6 +639,7 @@ export function createRpcWorker(options: {
         rejectActivePrompt(assistantFailure || "Worker run aborted");
         return;
       }
+      rejectSteers(new Error("Worker prompt settled before steer acknowledgement"));
       cleanup();
       activePrompt = undefined;
       resolve({ text, truncated });
@@ -647,6 +673,7 @@ export function createRpcWorker(options: {
         for (const id of pendingDialogs) respondToUiRequest(id, { cancelled: true });
         return Promise.resolve({ text: "", truncated: false });
       }
+      rejectSteers(new Error("Worker prompt interrupted"));
       const prompt = activePrompt;
       let resolve!: (output: { text: string; truncated: boolean }) => void;
       let reject!: (error: Error) => void;
@@ -660,6 +687,31 @@ export function createRpcWorker(options: {
         terminateWorker(error instanceof Error ? error : new Error(String(error)));
       }
       return promise;
+    },
+    steer(message, signal) {
+      if (disposed || proc.killed) return Promise.reject(new Error("Worker is not running"));
+      if (signal?.aborted) return Promise.reject(new Error("Worker steer aborted"));
+      if (interruption || awaitingAbortedSettle || activePrompt?.disposition !== "started" || activePrompt.steeringDisabled) {
+        return Promise.reject(new Error("Worker has no safely started active prompt"));
+      }
+      return new Promise<"queued" | "handled">((resolve, reject) => {
+        const id = randomId("steer");
+        const abortHandler = () => {
+          pendingSteers.delete(id);
+          cleanup();
+          reject(new Error("Worker steer aborted"));
+        };
+        const cleanup = () => signal?.removeEventListener("abort", abortHandler);
+        pendingSteers.set(id, { resolve, reject, cleanup });
+        signal?.addEventListener("abort", abortHandler, { once: true });
+        try {
+          send({ id, type: "steer", message });
+        } catch (error) {
+          pendingSteers.delete(id);
+          cleanup();
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      });
     },
     prompt(message, options = {}) {
       if (disposed || proc.killed) {
@@ -730,6 +782,8 @@ export function createRpcWorker(options: {
     },
 
     abort() {
+      rejectSteers(new Error("Worker aborted"));
+      if (activePrompt) activePrompt.steeringDisabled = true;
       try {
         send({ type: "abort" });
       } catch {

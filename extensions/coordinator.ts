@@ -4,6 +4,7 @@ import { createServer, createConnection, type Server, type Socket } from "node:n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+export type WorkerMail = { kind: "finding" | "blocker" | "question"; message: string; required?: boolean };
 export type WorkerSlot = { signal: AbortSignal; token: string; release(): void };
 export type WorkerCoordinator = {
   endpoint: string;
@@ -11,6 +12,7 @@ export type WorkerCoordinator = {
   close(): Promise<void>;
 };
 
+type MailHandler = (token: string, mail: WorkerMail, signal: AbortSignal) => Promise<string | undefined> | string | undefined;
 type Lease = {
   socket: Socket;
   token: string;
@@ -18,8 +20,49 @@ type Lease = {
   parent?: Lease;
   active: boolean;
   pendingResume?: Socket;
+  mailSockets: Set<Socket>;
 };
 type Request = { socket: Socket; depth: number; parent?: Lease; resume?: Lease };
+
+const CONTROL_LINE_LIMIT = 128;
+export const WORKER_MESSAGE_LIMIT = 4000;
+// JSON can use six characters to escape a single input code unit.
+const MAIL_LINE_LIMIT = WORKER_MESSAGE_LIMIT * 6 + CONTROL_LINE_LIMIT;
+
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text); }
+  catch { return undefined; }
+}
+
+function readWorkerMail(value: unknown): WorkerMail | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { kind, message, required } = value as Partial<WorkerMail>;
+  if ((kind !== "finding" && kind !== "blocker" && kind !== "question") ||
+    typeof message !== "string" || message.length > WORKER_MESSAGE_LIMIT ||
+    (required !== undefined && typeof required !== "boolean")) return;
+  return required === undefined ? { kind, message } : { kind, message, required };
+}
+
+async function deliverMail(socket: Socket, lease: Lease, mail: WorkerMail, handler: MailHandler): Promise<void> {
+  const controller = new AbortController();
+  lease.mailSockets.add(socket);
+  socket.once("close", () => {
+    lease.mailSockets.delete(socket);
+    controller.abort();
+  });
+  const waitForReply = mail.kind === "question" && mail.required === true;
+  try {
+    const result = handler(lease.token, mail, controller.signal);
+    if (!waitForReply) socket.end("ok\n");
+    const reply = await result;
+    if (!waitForReply || socket.destroyed) return;
+    if (reply === undefined) socket.end("ok\n");
+    else if (typeof reply === "string" && reply.length <= WORKER_MESSAGE_LIMIT) socket.end(`reply ${JSON.stringify(reply)}\n`);
+    else socket.end("mail failed\n");
+  } catch {
+    if (!socket.destroyed && !socket.writableEnded) socket.end("mail failed\n");
+  }
+}
 
 function connectCommand(endpoint: string, command: string, signal?: AbortSignal): Promise<WorkerSlot> {
   if (signal?.aborted) return Promise.reject(new Error("Worker slot request cancelled"));
@@ -46,7 +89,7 @@ function connectCommand(endpoint: string, command: string, signal?: AbortSignal)
     socket.on("data", (chunk: Buffer) => {
       buffer += chunk.toString("utf8");
       if (!buffer.includes("\n")) {
-        if (buffer.length > 128) fail(new Error("Invalid worker coordinator response"));
+        if (buffer.length > CONTROL_LINE_LIMIT) fail(new Error("Invalid worker coordinator response"));
         return;
       }
       const match = /^granted ([0-9a-f-]{36})\n$/.exec(buffer);
@@ -70,32 +113,58 @@ export function acquireWorkerSlot(
   return connectCommand(endpoint, `acquire ${depth}${parentToken ? ` ${parentToken}` : ""}`, signal);
 }
 
-function control(endpoint: string, command: string, signal?: AbortSignal): Promise<void> {
+function requestResponse(endpoint: string, command: string, lineLimit: number, signal?: AbortSignal): Promise<string> {
   if (signal?.aborted) return Promise.reject(new Error("Worker coordinator request cancelled"));
   return new Promise((resolve, reject) => {
     const socket = createConnection(endpoint);
+    socket.setEncoding("utf8");
     let buffer = "";
     let done = false;
-    const finish = (error?: Error) => {
+    const finish = (result: string | Error) => {
       if (done) return;
       done = true;
       signal?.removeEventListener("abort", onAbort);
       socket.destroy();
-      if (error) reject(error);
-      else resolve();
+      if (typeof result === "string") resolve(result);
+      else reject(result);
     };
     const onAbort = () => finish(new Error("Worker coordinator request cancelled"));
+    socket.on("error", (error) => finish(error));
+    socket.on("close", () => finish(new Error("Worker coordinator connection closed")));
     signal?.addEventListener("abort", onAbort, { once: true });
     if (signal?.aborted) { onAbort(); return; }
     socket.on("connect", () => socket.write(`${command}\n`));
-    socket.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString("utf8");
-      if (buffer === "ok\n") finish();
-      else if (buffer.includes("\n") || buffer.length > 128) finish(new Error(buffer.trim() || "Invalid coordinator response"));
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const end = buffer.indexOf("\n");
+      if (buffer.length > lineLimit || (end !== -1 && end !== buffer.length - 1)) {
+        finish(new Error("Invalid worker coordinator response"));
+      } else if (end !== -1) finish(buffer.slice(0, end));
     });
-    socket.on("error", (error) => finish(error));
-    socket.on("close", () => finish(new Error("Worker coordinator connection closed")));
   });
+}
+
+async function control(endpoint: string, command: string, signal?: AbortSignal): Promise<void> {
+  const response = await requestResponse(endpoint, command, CONTROL_LINE_LIMIT, signal);
+  if (response !== "ok") throw new Error(response || "Invalid worker coordinator response");
+}
+
+export async function sendWorkerMail(
+  endpoint: string,
+  token: string,
+  mail: WorkerMail,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const payload = readWorkerMail(mail);
+  if (!payload || token.length !== 36 || /[^0-9a-f-]/.test(token)) throw new Error("Invalid worker mail request");
+  const response = await requestResponse(endpoint, `mail ${token} ${JSON.stringify(payload)}`, MAIL_LINE_LIMIT, signal);
+  if (response === "ok") return;
+  if (response === "invalid request" || response === "mail failed") throw new Error(response);
+  if (response.startsWith("reply ")) {
+    const reply = parseJson(response.slice(6));
+    if (typeof reply === "string" && reply.length <= WORKER_MESSAGE_LIMIT) return reply;
+  }
+  throw new Error("Invalid worker coordinator response");
 }
 
 export function yieldWorkerSlot(endpoint: string, token: string, signal?: AbortSignal): Promise<void> {
@@ -114,7 +183,7 @@ export async function createWorkerCoordinator(limits: {
   maxActive: number;
   maxLive: number;
   maxDepth?: 1 | 2;
-}): Promise<WorkerCoordinator> {
+}, onMail?: MailHandler): Promise<WorkerCoordinator> {
   const maxDepth = limits.maxDepth ?? 2;
   if (!Number.isSafeInteger(limits.maxActive) || limits.maxActive < 1 ||
     !Number.isSafeInteger(limits.maxLive) || limits.maxLive < limits.maxActive ||
@@ -136,6 +205,7 @@ export async function createWorkerCoordinator(limits: {
     for (const child of [...leases.values()]) if (child.parent === lease) child.socket.destroy();
     for (const request of [...queue]) if (request.parent === lease || request.resume === lease) request.socket.destroy();
     lease.pendingResume?.destroy();
+    for (const socket of lease.mailSockets) socket.destroy();
     leases.delete(lease.token);
     manualHolds.delete(lease);
     if (lease.active) active--;
@@ -166,6 +236,7 @@ export async function createWorkerCoordinator(limits: {
           depth: request.depth,
           parent: request.parent,
           active: true,
+          mailSockets: new Set(),
         };
         leases.set(lease.token, lease);
         active++;
@@ -175,15 +246,27 @@ export async function createWorkerCoordinator(limits: {
   };
   const server: Server = createServer((socket) => {
     sockets.add(socket);
+    socket.setEncoding("utf8");
     let buffer = "";
     let requested = false;
-    socket.on("data", (chunk: Buffer) => {
+    socket.on("data", (chunk: string) => {
       if (requested) { socket.destroy(); return; }
-      buffer += chunk.toString("utf8");
-      if (buffer.length > 128) { socket.destroy(); return; }
-      if (!buffer.includes("\n")) return;
+      buffer += chunk;
+      const isMail = buffer.startsWith("mail ");
+      if (buffer.length > (isMail ? MAIL_LINE_LIMIT : CONTROL_LINE_LIMIT)) { socket.destroy(); return; }
+      const end = buffer.indexOf("\n");
+      if (end === -1) return;
       requested = true;
-      if (buffer.indexOf("\n") !== buffer.length - 1) { socket.destroy(); return; }
+      if (end !== buffer.length - 1) { socket.destroy(); return; }
+      if (isMail) {
+        const tokenEnd = buffer.indexOf(" ", 5);
+        const lease = tokenEnd !== -1 ? leases.get(buffer.slice(5, tokenEnd)) : undefined;
+        if (!onMail || lease?.depth !== 1 || lease.socket.destroyed) { socket.end("invalid request\n"); return; }
+        const mail = readWorkerMail(parseJson(buffer.slice(tokenEnd + 1, end)));
+        if (!mail) { socket.end("invalid request\n"); return; }
+        void deliverMail(socket, lease, mail, onMail);
+        return;
+      }
       const parts = buffer.trim().split(" ");
       if (parts[0] === "acquire") {
         const depth = Number(parts[1]);

@@ -52,7 +52,7 @@ for (const workerDepth of [1, 2]) {
   test(`depth-${workerDepth} default tools include codemode and tool_search in task subsets`, () => {
     withWorkerEnvironment(workerDepth - 1, undefined, () => {
       const expected = ["read", "write", "edit", "bash", "codemode", "tool_search"];
-      if (workerDepth === 1) expected.push("delegate_tasks");
+      if (workerDepth === 1) expected.push("delegate_report", "delegate_tasks");
       const tool = registeredTool();
       assert.equal(
         tool.parameters.properties.tasks.items.properties.tools.description,
@@ -85,7 +85,7 @@ for (const workerDepth of [1, 2]) {
         routeTasks(context, [{ task: "inspect", tools: ["read", "bash"] }], config)[0]?.tools,
         ["read", "bash"],
       );
-      for (const name of ["write", "edit", "codemode", "tool_search", "delegate_tasks"]) {
+      for (const name of ["write", "edit", "codemode", "tool_search", "delegate_tasks", "delegate_report"]) {
         assert.throws(
           () => routeTasks(context, [{ task: "excluded", tools: ["read", name] }], config),
           /task tools must be a subset of the worker allowlist/,
@@ -122,14 +122,14 @@ test("nesting is enabled at depth one by default, disabled at depth two or with 
     } as any;
     process.env.PI_DELEGATE_WORKER_DEPTH = "1";
     delegateWorkersExtension(pi);
-    assert.deepEqual(tools, ["delegate_tasks"]);
+    assert.deepEqual(tools.splice(0), ["delegate_report", "delegate_tasks"]);
     process.env.PI_DELEGATE_WORKER_DEPTH = "2";
     delegateWorkersExtension(pi);
-    assert.deepEqual(tools, ["delegate_tasks"]);
+    assert.deepEqual(tools.splice(0), []);
     process.env.PI_DELEGATE_WORKER_DEPTH = "1";
     process.env.PI_DELEGATE_MAX_DEPTH = "1";
     delegateWorkersExtension(pi);
-    assert.deepEqual(tools, ["delegate_tasks"]);
+    assert.deepEqual(tools.splice(0), ["delegate_report"]);
   } finally {
     for (const [index, name] of names.entries()) {
       const value = previous[index];
@@ -154,7 +154,8 @@ test("delegate_wait validates its optional completion condition", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { parameters } = registeredTool("delegate_wait");
     assert.equal(parameters.properties.until.type, "string");
-    assert.deepEqual([...parameters.properties.until.enum].sort(), ["all", "any"]);
+    assert.deepEqual([...parameters.properties.until.enum].sort(), ["all", "any", "event"]);
+    assert.equal(Check(parameters, { until: "event" }), true);
     assert.equal(Check(parameters, {}), true);
     assert.equal(Check(parameters, { ids: ["w1"], until: "any" }), true);
     assert.equal(Check(parameters, { until: "all" }), true);

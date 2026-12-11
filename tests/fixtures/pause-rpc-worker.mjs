@@ -30,7 +30,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     active = true;
     send({ type: "response", id: record.id, command: "prompt", success: true, data: { disposition: "started" } });
     send({ type: "agent_start" });
-    if (prompts === 1) {
+    if (prompts === 1 && existsSync("ask-parent") && record.message.includes("ask before finishing")) {
+      void (async () => {
+        const { default: extension } = await import(process.env.TEST_WORKER_EXTENSION);
+        const tools = new Map();
+        extension({
+          on() {}, registerCommand() {}, registerMessageRenderer() {},
+          registerTool: (tool) => tools.set(tool.name, tool),
+        });
+        const result = await tools.get("delegate_report").execute("report-question", { kind: "question", message: "Which fixture?", required: true });
+        const answer = result.content[0].text;
+        log({ type: "answer", answer });
+        finish(`Used ${answer}`);
+      })().catch((error) => { console.error(error); process.exitCode = 1; process.stdin.destroy(); });
+    } else if (prompts === 1) {
       send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial evidence" } });
       timer = setInterval(() => {
         if (existsSync("release-workers") || existsSync(`release-${process.pid}`)) {

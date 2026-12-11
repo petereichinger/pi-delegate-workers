@@ -8,6 +8,7 @@ The agent decides what to delegate from normal prompts. Tasks run in `pi --mode 
 
 - `delegate_tasks` with parent-agent-selected `fast`, `balanced`, or `deep` profiles
 - background jobs return IDs immediately and report results separately as they finish; `delegate_wait` collects their results when needed
+- `delegate_steer` and `delegate_reply` for parent-to-worker messages; `delegate_report` for direct workers
 - `delegate_cancel`, `delegate_pause`, and `delegate_resume` for main-agent job control; `/cancel-worker 13` also cancels the job shown as `w13` in the live widget
 - optional deadlines starting when a job launches; jobs have no timeout by default
 - session-wide coordinator queues jobs across overlapping calls and limits concurrent execution
@@ -162,7 +163,8 @@ The agent calls `delegate_tasks` with structured agent tasks. Top-level calls al
 Depth-one workers can call `delegate_tasks` to run nested work inline. They wait for nested results, and yield their active slot while children run. Depth-two workers cannot delegate.
 
 - Aborting an active parent run (for example, with Escape) cancels its session's running, queued, and paused jobs. Escape does not cancel jobs when the parent is idle; use `/cancel-worker <id>` then. Switching sessions, reloading, or exiting also cancels jobs.
-- Each job posts a status notification immediately. Its result enters the originating session when Pi can append it without interrupting an active turn. Completion does not start a new model turn. Pi adds each background job's reported usage to the session totals when it ends, even if nobody calls `delegate_wait`. The `/session` breakdown groups this usage under `delegate-workers/background` because it can include tool and compaction usage.
+- Each job posts a status notification and sends its terminal result through the worker inbox. A terminal result can continue the parent run or start a turn if the parent is idle. Cancellations caused by aborting the parent do not restart it.
+- Pi adds each background job's reported usage to the session totals when it ends, even if nobody calls `delegate_wait`. The `/session` breakdown groups this usage under `delegate-workers/background` because it can include tool and compaction usage.
 - Workers can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue. Other worker UI requests are not forwarded.
 - In Pi’s terminal UI, agent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
 
@@ -189,7 +191,7 @@ The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out
 
 `timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the worker is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 
-`tools` is an optional non-empty array of distinct tool names for one task. It must be a subset of `PI_DELEGATE_TOOLS` (or the default `read,write,edit,bash,codemode,tool_search,delegate_tasks,consult_advisor` for eligible depth-one workers; depth-two workers cannot delegate, and `consult_advisor` is available only where a higher tier exists). For read-only tasks, use `"tools": ["read", "codemode", "tool_search"]` when all three tools are in the worker allowlist. Do not exclude `codemode` or `tool_search` just because the task is read-only. Add `bash` only when command access is needed. Explicit tool restrictions remain authoritative; no tools are added automatically. `codemode` runs JavaScript scripts that call available tools; `tool_search` finds and declares deferred tools, such as MCP tools. Both are available by default at either depth. To allow file search tools (`grep`, `find`, or `ls`) in a subset, first add them to `PI_DELEGATE_TOOLS`. Omitting `tools` preserves the current worker behavior.
+`tools` is an optional non-empty array of distinct tool names for one task. It must be a subset of `PI_DELEGATE_TOOLS` (or the default `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks,consult_advisor` for eligible depth-one workers; depth-two workers cannot delegate, and `consult_advisor` is available only where a higher tier exists). For read-only tasks, use `"tools": ["read", "codemode", "tool_search"]` when all three tools are in the worker allowlist. Do not exclude `codemode` or `tool_search` just because the task is read-only. Add `bash` only when command access is needed. Explicit tool restrictions remain authoritative; no tools are added automatically. `codemode` runs JavaScript scripts that call available tools; `tool_search` finds and declares deferred tools, such as MCP tools. Both are available by default at either depth. To allow file search tools (`grep`, `find`, or `ls`) in a subset, first add them to `PI_DELEGATE_TOOLS`. Omitting `tools` preserves the current worker behavior.
 
 Each worker starts with the resolved profile on its command line:
 
@@ -216,6 +218,13 @@ The parent selection persists in `getAgentDir()/extensions/delegate-advisor.json
 
 Both parent and worker consultations send the question and bounded recent text from the active conversation to the target model's provider. This includes tool-result text, but not tool arguments, images, or reasoning. Conversation text is not automatically redacted; choose advisor providers accordingly. A worker tier or explicit parent selection can send this text to a different provider. Do not enable those routes for conversations you cannot share with that provider.
 
+### Communicate with workers
+
+- `delegate_steer({ "id": "w2", "message": "Use the existing test fixture." })` queues a note for a running direct worker. Pi can deliver it before the worker's next model call, after its current tools finish. `queued` is not a delivery receipt; `handled` means an input handler intercepted the note. Steering does not restart jobs or interrupt tools.
+- A direct worker can call `delegate_report({ "kind": "finding", "message": "The fixture already covers this case." })`. The other kinds are `blocker` and `question`. Routine progress belongs in the live widget. `delegate_report` is available by default to direct workers only; explicit tool lists must include it to allow reporting.
+- A question has an ID. The parent can answer with `delegate_reply({ "questionId": "…", "message": "Use the existing fixture." })`, ask the user, or cancel the job. A question with `required: true` waits for the reply, releases the worker's active slot, and keeps its live slot. The worker must reacquire active capacity before continuing. Pausing, cancellation, or timeout can close the question. An ordinary question does not block; its reply is queued as steering if the worker is still running.
+- The parent receives events at the next safe model boundary or through a pending `delegate_wait`, not both. Questions and terminal events start a continuation when the parent is idle. Idle findings and blockers enter the transcript without starting a turn. A continuation does not have to produce a user-facing progress update.
+
 ### Query job status
 
 The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot immediately; it does not wait for workers. It covers direct agent jobs, not nested workers. The snapshot includes the job ID, state, a short label, and progress or the worker tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
@@ -238,7 +247,7 @@ Resuming waits for interrupted nested calls to settle before the worker starts a
 
 ### Wait for job results
 
-By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }` to return results that are already available, or wait for the first completion. Set `ids` to select specific jobs. Without `ids`, the tool selects direct jobs queued or running when the wait starts, plus finished results not yet collected. Jobs submitted later are not included.
+By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }` to return results that are already available, or wait for the first completion. Use `{ "until": "event" }` to also return on a worker finding, blocker, or question. A selected worker's question can end any wait early so the parent can answer. Set `ids` to select specific jobs. Without `ids`, the tool selects direct jobs queued or running when the wait starts, plus finished results not yet collected. Jobs submitted later are not included.
 
 With `until: "any"`, the result lists pending jobs in `pendingIds` and reports any paused, pausing, or blocked jobs in `skippedIds`, even if explicitly selected. The wait returns without results if all selected jobs are blocked. With the default `until: "all"`, an explicit selection of a paused or blocked job is an error. If a selected job becomes blocked during a wait for all, the wait returns control with an error without collecting results.
 
@@ -247,7 +256,7 @@ Finished results are available by ID for the last 50 jobs in the session. The to
 ## Environment settings
 
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
-- `PI_DELEGATE_TOOLS` — comma-separated worker tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible worker consultations.
+- `PI_DELEGATE_TOOLS` — comma-separated worker tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible worker consultations.
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including workers that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
 - `PI_DELEGATE_MAX_DEPTH` — maximum delegation depth: `2` (default; allow one nested level) or `1` (disable nesting)
