@@ -2,28 +2,28 @@
 
 A local pi package that adds a `delegate_tasks` tool for model-directed delegation.
 
-The agent decides what to delegate from normal prompts. Tasks run in `pi --mode rpc` workers and return compact summaries. Top-level tasks always launch in the background; `delegate_wait` collects their results. Depth-one workers can delegate nested tasks inline and wait for them before continuing.
+The parent agent decides what to delegate from normal prompts. Each subagent runs in a separate `pi --mode rpc` process and returns a short summary. Top-level jobs run in the background; `delegate_wait` collects their results. Top-level subagents can delegate one level deeper by default.
 
 ## What it does
 
 - `delegate_tasks` with parent-agent-selected `fast`, `balanced`, or `deep` profiles
 - background jobs return IDs immediately and report results separately as they finish; `delegate_wait` collects their results when needed
-- `delegate_steer` and `delegate_reply` for parent-to-worker messages; `delegate_report` for direct workers
+- `delegate_steer` and `delegate_reply` for parent-to-subagent messages; `delegate_report` for direct subagents
 - `delegate_cancel`, `delegate_pause`, and `delegate_resume` for main-agent job control; `/cancel-worker 13` also cancels the job shown as `w13` in the live widget
 - optional deadlines starting when a job launches; jobs have no timeout by default
 - session-wide coordinator queues jobs across overlapping calls and limits concurrent execution
 - nested delegation by default, with a shared coordinator and descendant cancellation
 - per-profile model and thinking level configuration
-- ordered model tiers with blocking, tool-free advisor consultations for eligible workers
+- ordered model tiers with blocking, tool-free advisor consultations for eligible subagents
 - persistent `/advisor` selection for the parent agent without changing its session model
 - automatic model-set selection from the active parent model
 - per-task model-set overrides for aligned or cross-model delegation
 - global, Git-repository, and current-directory JSON configuration
-- live per-worker widget with a stable goal line and changing current activity
-- progress text and current tool activity streamed from each worker over RPC
-- per-worker synthesis before returning results to the parent
-- worker token and cost usage added to the parent session totals
-- default worker tools include `codemode` and `tool_search`, plus `consult_advisor` where eligible and `delegate_tasks` for depth-one workers; depth-two workers cannot delegate; optional per-task tool subsets
+- live widget with a goal and current activity for each subagent
+- progress text and current tool activity streamed from each subagent over RPC
+- per-subagent synthesis before returning results to the parent
+- subagent token and cost usage added to the parent session totals
+- default subagent tools include `codemode` and `tool_search`, plus `consult_advisor` where eligible and `delegate_tasks` for depth-one subagents; depth-two subagents cannot delegate; optional per-task tool subsets
 
 The parent agent selects profiles using this rubric:
 
@@ -104,11 +104,11 @@ All files are optional. They are deeply merged in this order:
 }
 ```
 
-Valid thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Models must use an exact `provider/model` identifier. Parent model routes use minimatch-compatible `provider/model` patterns and the first matching route wins. The extension resolves configured worker models through pi's model registry and verifies model-specific thinking-level support before spawning workers.
+Valid thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Models must use an exact `provider/model` identifier. Parent model routes use minimatch-compatible `provider/model` patterns and the first matching route wins. The extension resolves configured subagent models through pi's model registry and verifies model-specific thinking-level support before spawning workers.
 
-Model sets overlay the top-level profiles. `modelSets.<name>.tiers` is an ordered array from lowest to highest rank. Each tier has an `id` and exact `model`, with optional `thinkingLevel` and `advisorOnly`. An advisor-only tier is available for consultation, not as a worker profile. Profile strings are aliases to tier IDs in that set; the `claude` example maps the three worker profiles to tiers and reserves the last tier for advice. A tier alias uses the tier's model and thinking level, not the top-level profile. If the tier omits the thinking level, Pi uses its startup setting for a worker and the provider default for a consultation.
+Model sets overlay the top-level profiles. `modelSets.<name>.tiers` is an ordered array from lowest to highest rank. Each tier has an `id` and exact `model`, with optional `thinkingLevel` and `advisorOnly`. An advisor-only tier is available for consultation, not as a subagent profile. Profile strings are aliases to tier IDs in that set; the `claude` example maps the three subagent profiles to tiers and reserves the last tier for advice. A tier alias uses the tier's model and thinking level, not the top-level profile. If the tier omits the thinking level, Pi uses its startup setting for a subagent and the provider default for a consultation.
 
-Legacy profile objects remain supported, including configurations without model sets. In the `diverse` example, model-set profile objects supply models while top-level profiles supply thinking levels. For a named legacy model set without explicit tiers, advisor tiers are inferred from explicitly resolved models in `fast`, `balanced`, `deep` order. In an explicitly tiered set, a profile that uses a legacy object instead of a tier alias has no known rank, so it cannot use worker tier escalation.
+Legacy profile objects remain supported, including configurations without model sets. In the `diverse` example, model-set profile objects supply models while top-level profiles supply thinking levels. For a named legacy model set without explicit tiers, advisor tiers are inferred from explicitly resolved models in `fast`, `balanced`, `deep` order. In an explicitly tiered set, a profile that uses a legacy object instead of a tier alias has no known rank, so it cannot use subagent tier escalation.
 
 For each task, model-set selection uses this precedence:
 
@@ -152,7 +152,7 @@ Use a normal prompt, for example: “Run `yarn testBlabla` in the background whi
 
 ## Tool usage
 
-The agent calls `delegate_tasks` with structured agent tasks. Top-level calls always launch tasks in the background and return IDs immediately. There is no `mode` field:
+The agent calls `delegate_tasks` with structured tasks. Top-level calls always launch tasks in the background and return IDs immediately. There is no `mode` field:
 
 ```json
 {
@@ -160,13 +160,13 @@ The agent calls `delegate_tasks` with structured agent tasks. Top-level calls al
 }
 ```
 
-Depth-one workers can call `delegate_tasks` to run nested work inline. They wait for nested results, and yield their active slot while children run. Depth-two workers cannot delegate.
+Depth-one subagents can call `delegate_tasks` to run nested work inline. They wait for nested results, and yield their active slot while children run. Depth-two subagents cannot delegate.
 
 - Aborting an active parent run (for example, with Escape) cancels its session's running, queued, and paused jobs. Escape does not cancel jobs when the parent is idle; use `/cancel-worker <id>` then. Switching sessions, reloading, or exiting also cancels jobs.
-- Each job posts a status notification and sends its terminal result through the worker inbox. A terminal result can continue the parent run or start a turn if the parent is idle. Cancellations caused by aborting the parent do not restart it.
+- When a job ends, it posts a status notification and sends its result to the parent. A terminal result can continue the parent run or start a turn if the parent is idle. Cancellations caused by aborting the parent do not restart it.
 - Pi adds each background job's reported usage to the session totals when it ends, even if nobody calls `delegate_wait`. The `/session` breakdown groups this usage under `delegate-workers/background` because it can include tool and compaction usage.
-- Workers can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue. Other worker UI requests are not forwarded.
-- In Pi’s terminal UI, agent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
+- Subagents can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue. Other subagent UI requests are not forwarded.
+- In Pi’s terminal UI, subagent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
 
 A call can include multiple tasks:
 
@@ -183,29 +183,29 @@ A call can include multiple tasks:
       "timeoutMs": 1800000
     }
   ],
-  "sharedContext": "Optional context shared by every worker"
+  "sharedContext": "Optional context shared by every subagent"
 }
 ```
 
 The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out to infer it from the active parent model. Empty or whitespace-only values also use automatic routing. A non-empty task model set overrides automatic routing only for that task; unknown names are rejected. Tasks must use the structured object format shown above.
 
-`timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the worker is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
+`timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the subagent is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 
-`tools` is an optional non-empty array of distinct tool names for one task. It must be a subset of `PI_DELEGATE_TOOLS` (or the default `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks,consult_advisor` for eligible depth-one workers; depth-two workers cannot delegate, and `consult_advisor` is available only where a higher tier exists). For read-only tasks, use `"tools": ["read", "codemode", "tool_search"]` when all three tools are in the worker allowlist. Do not exclude `codemode` or `tool_search` just because the task is read-only. Add `bash` only when command access is needed. Explicit tool restrictions remain authoritative; no tools are added automatically. `codemode` runs JavaScript scripts that call available tools; `tool_search` finds and declares deferred tools, such as MCP tools. Both are available by default at either depth. To allow file search tools (`grep`, `find`, or `ls`) in a subset, first add them to `PI_DELEGATE_TOOLS`. Omitting `tools` preserves the current worker behavior.
+`tools` is an optional non-empty array of distinct tool names for one task. It must be a subset of `PI_DELEGATE_TOOLS` (or the default `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks,consult_advisor` for eligible depth-one subagents; depth-two subagents cannot delegate, and `consult_advisor` is available only where a higher tier exists). For read-only tasks, use `"tools": ["read", "codemode", "tool_search"]` when all three tools are in the subagent allowlist. Do not exclude `codemode` or `tool_search` just because the task is read-only. Add `bash` only when command access is needed. Explicit tool restrictions remain authoritative; no tools are added automatically. `codemode` runs JavaScript scripts that call available tools; `tool_search` finds and declares deferred tools, such as MCP tools. Both are available by default at either depth. To allow file search tools (`grep`, `find`, or `ls`) in a subset, first add them to `PI_DELEGATE_TOOLS`. Omitting `tools` preserves the current subagent behavior.
 
-Each worker starts with the resolved profile on its command line:
+The extension passes the resolved settings to the worker process:
 
 ```bash
 pi --mode rpc --no-session --model provider/model --thinking medium --tools ...
 ```
 
-The same model and thinking level are used for investigation and the worker's synthesis pass. If either pass fails (for example, because the provider rejects the request at its usage limit), the result reports `error`, identifies the failed pass, and includes available findings. The worker skips synthesis if investigation fails. Top-level calls append reported usage to parent session totals, including nested worker tools and worker compaction.
+The same model and thinking level are used for investigation and the subagent's synthesis pass. If either pass fails (for example, because the provider rejects the request at its usage limit), the result reports `error`, identifies the failed pass, and includes available findings. The subagent skips synthesis if investigation fails. Top-level calls append reported usage to parent session totals, including nested subagent tools and subagent compaction.
 
 ### Consult an advisor
 
-An eligible worker can call `consult_advisor` with `{ "question": "Check this conclusion" }`. The default target is the next higher tier in its resolved model set. To jump to a specific higher tier, use `{ "question": "Check this conclusion", "target": "advisor" }`, where `target` is a tier ID. Workers at the top tier have no advisor. Explicit global (`PI_DELEGATE_TOOLS`) and per-task (`tools`) allowlists remain authoritative: include `consult_advisor` in each explicit list that applies to enable it where eligible. It is not added to restricted lists automatically.
+An eligible subagent can call `consult_advisor` with `{ "question": "Check this conclusion" }`. The default target is the next higher tier in its resolved model set. To jump to a specific higher tier, use `{ "question": "Check this conclusion", "target": "advisor" }`, where `target` is a tier ID. Subagents at the top tier have no advisor. Explicit global (`PI_DELEGATE_TOOLS`) and per-task (`tools`) allowlists remain authoritative: include `consult_advisor` in each explicit list that applies to enable it where eligible. It is not added to restricted lists automatically.
 
-A consultation makes one blocking, tool-free model call with a five-minute timeout. It does not change the worker's model or start another delegation. Advisors cannot call tools, consult another advisor, or recursively escalate.
+A consultation makes one blocking, tool-free model call with a five-minute timeout. It does not change the subagent's model or start another delegation. Advisors cannot call tools, consult another advisor, or recursively escalate.
 
 The parent agent also has `consult_advisor`, controlled by `/advisor`:
 
@@ -214,20 +214,20 @@ The parent agent also has `consult_advisor`, controlled by `/advisor`:
 - `/advisor off` disables parent consultations.
 - `/advisor` with no arguments shows the saved selection and its current resolution.
 
-The parent selection persists in `getAgentDir()/extensions/delegate-advisor.json` (`<agent-dir>/extensions/delegate-advisor.json`). Resolution is dynamic: changes to the active parent model or thinking level affect `auto` without changing the saved selection. Selecting or consulting an advisor never changes the parent session model. Parent selection is separate from worker tier escalation.
+The parent selection persists in `getAgentDir()/extensions/delegate-advisor.json` (`<agent-dir>/extensions/delegate-advisor.json`). Resolution is dynamic: changes to the active parent model or thinking level affect `auto` without changing the saved selection. Selecting or consulting an advisor never changes the parent session model. Parent selection is separate from subagent tier escalation.
 
-Both parent and worker consultations send the question and bounded recent text from the active conversation to the target model's provider. This includes tool-result text, but not tool arguments, images, or reasoning. Conversation text is not automatically redacted; choose advisor providers accordingly. A worker tier or explicit parent selection can send this text to a different provider. Do not enable those routes for conversations you cannot share with that provider.
+Both parent and subagent consultations send the question and bounded recent text from the active conversation to the target model's provider. This includes tool-result text, but not tool arguments, images, or reasoning. Conversation text is not automatically redacted; choose advisor providers accordingly. A subagent tier or explicit parent selection can send this text to a different provider. Do not enable those routes for conversations you cannot share with that provider.
 
-### Communicate with workers
+### Communicate with subagents
 
-- `delegate_steer({ "id": "w2", "message": "Use the existing test fixture." })` queues a note for a running direct worker. Pi can deliver it before the worker's next model call, after its current tools finish. `queued` is not a delivery receipt; `handled` means an input handler intercepted the note. Steering does not restart jobs or interrupt tools.
-- A direct worker can call `delegate_report({ "kind": "finding", "message": "The fixture already covers this case." })`. The other kinds are `blocker` and `question`. Routine progress belongs in the live widget. `delegate_report` is available by default to direct workers only; explicit tool lists must include it to allow reporting.
-- A question has an ID. The parent can answer with `delegate_reply({ "questionId": "…", "message": "Use the existing fixture." })`, ask the user, or cancel the job. A question with `required: true` waits for the reply, releases the worker's active slot, and keeps its live slot. The worker must reacquire active capacity before continuing. Pausing, cancellation, or timeout can close the question. An ordinary question does not block; its reply is queued as steering if the worker is still running.
+- `delegate_steer({ "id": "w2", "message": "Use the existing test fixture." })` queues a note for a running direct subagent. Pi can deliver it before the subagent's next model call, after its current tools finish. `queued` is not a delivery receipt; `handled` means an input handler intercepted the note. Steering does not restart jobs or interrupt tools.
+- A direct subagent can call `delegate_report({ "kind": "finding", "message": "The fixture already covers this case." })`. The other kinds are `blocker` and `question`. Routine progress belongs in the live widget. `delegate_report` is available by default to direct subagents only; explicit tool lists must include it to allow reporting.
+- A question has an ID. The parent can answer with `delegate_reply({ "questionId": "…", "message": "Use the existing fixture." })`, ask the user, or cancel the job. A question with `required: true` waits for the reply, releases the subagent's active slot, and keeps its live slot. The subagent must reacquire active capacity before continuing. Pausing, cancellation, or timeout can close the question. An ordinary question does not block; its reply is queued as steering if the subagent is still running.
 - The parent receives events at the next safe model boundary or through a pending `delegate_wait`, not both. Questions and terminal events start a continuation when the parent is idle. Idle findings and blockers enter the transcript without starting a turn. A continuation does not have to produce a user-facing progress update.
 
 ### Query job status
 
-The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot immediately; it does not wait for workers. It covers direct agent jobs, not nested workers. The snapshot includes the job ID, state, a short label, and progress or the worker tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
+The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot of direct jobs, not nested jobs. It includes the job ID, state, a short label, and progress or the current tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
 
 Lookup by ID also covers the last 50 finished jobs in the current session. Session switches and reloads clear this history. A missing ID does not imply the job is still running.
 
@@ -241,13 +241,13 @@ The main agent can call these top-level tools with a direct job ID, for example 
 
 Repeated valid requests return the current state without repeating the action. Unsupported, finished, and unknown jobs are distinguished from accepted requests. Use `delegate_status` or the live widget to check the state.
 
-Once a manually paused worker releases its active slot, new top-level jobs wait until all manually paused workers resume or end. Other running workers and their children can continue. Resumes get active capacity before queued top-level launches. A paused worker also retains its live-process capacity. Its deadline continues to run, including while it waits to resume. Paused jobs do not survive a session switch, reload, worker crash, or exit.
+Once a manually paused subagent releases its active slot, new top-level jobs wait until all manually paused subagents resume or end. Other running subagents and their children can continue. Resumes get active capacity before queued top-level launches. A paused subagent also retains its live-process capacity. Its deadline continues to run, including while it waits to resume. Paused jobs do not survive a session switch, reload, worker crash, or exit.
 
-Resuming waits for interrupted nested calls to settle before the worker starts a new turn.
+Resuming waits for interrupted nested calls to settle before the subagent starts a new turn.
 
 ### Wait for job results
 
-By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }` to return results that are already available, or wait for the first completion. Use `{ "until": "event" }` to also return on a worker finding, blocker, or question. A selected worker's question can end any wait early so the parent can answer. Set `ids` to select specific jobs. Without `ids`, the tool selects direct jobs queued or running when the wait starts, plus finished results not yet collected. Jobs submitted later are not included.
+By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }` to return results that are already available, or wait for the first completion. Use `{ "until": "event" }` to also return on a subagent finding, blocker, or question. A selected subagent's question can end any wait early so the parent can answer. Set `ids` to select specific jobs. Without `ids`, the tool selects direct jobs queued or running when the wait starts, plus finished results not yet collected. Jobs submitted later are not included.
 
 With `until: "any"`, the result lists pending jobs in `pendingIds` and reports any paused, pausing, or blocked jobs in `skippedIds`, even if explicitly selected. The wait returns without results if all selected jobs are blocked. With the default `until: "all"`, an explicit selection of a paused or blocked job is an error. If a selected job becomes blocked during a wait for all, the wait returns control with an error without collecting results.
 
@@ -256,9 +256,9 @@ Finished results are available by ID for the last 50 jobs in the session. The to
 ## Environment settings
 
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
-- `PI_DELEGATE_TOOLS` — comma-separated worker tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible worker consultations.
+- `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
-- `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including workers that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
+- `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
 - `PI_DELEGATE_MAX_DEPTH` — maximum delegation depth: `2` (default; allow one nested level) or `1` (disable nesting)
 - `PI_DELEGATE_EXTRA_ARGS` — additional worker CLI arguments
 - `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH` — internal: inherited by workers to use the parent's coordinator; do not set them manually
@@ -267,12 +267,12 @@ When a resolved profile controls the model or thinking level, conflicting `--pro
 
 ## Notes
 
-- Workers run in the same CWD as the main session.
-- The session coordinator uses a private local socket (a named pipe on Windows). By default depth-one workers can call `delegate_tasks`. Set `PI_DELEGATE_MAX_DEPTH=1` to disable nesting. The default worker tool allowlist includes `delegate_tasks` at depth one; an explicit `PI_DELEGATE_TOOLS` or per-task `tools` list must include it to allow delegation. Depth-two workers cannot delegate. An active worker counts toward both limits; one waiting for children keeps its live-process slot but releases its active slot until its children finish. Root workers reserve one live-process slot for children, so the live-process cap cannot prevent all nested work. Cancelling a parent stops its queued and running descendants. Parallel nested `delegate_tasks` calls in the same worker are rejected; other tool calls must finish before that worker releases its active slot. Top-level queued tasks appear in the parent's live widget and can be cancelled with `/cancel-worker <id>`. The live widget groups nested tasks immediately below their parent (for example, `w1`, `w1.1`, `w1.2`, `w2`); nested tasks also appear in their worker's tool result. Cancelling a top-level parent also cancels its descendants. Results include `queue_wait_ms`. Closing the session stops its coordinator and workers.
+- Subagents run in the same CWD as the main session.
+- The session coordinator uses a private local socket (a named pipe on Windows). By default depth-one subagents can call `delegate_tasks`. Set `PI_DELEGATE_MAX_DEPTH=1` to disable nesting. The default subagent tool allowlist includes `delegate_tasks` at depth one; an explicit `PI_DELEGATE_TOOLS` or per-task `tools` list must include it to allow delegation. Depth-two subagents cannot delegate. An active subagent counts toward both limits; one waiting for children keeps its live-process slot but releases its active slot until its children finish. Root subagents reserve one live-process slot for children, so the live-process cap cannot prevent all nested work. Cancelling a parent stops its queued and running descendants. Parallel nested `delegate_tasks` calls in the same subagent are rejected; other tool calls must finish before that subagent releases its active slot. Top-level queued tasks appear in the parent's live widget and can be cancelled with `/cancel-worker <id>`. The live widget groups nested tasks immediately below their parent (for example, `w1`, `w1.1`, `w1.2`, `w2`); nested tasks also appear in their subagent's tool result. Cancelling a top-level parent also cancels its descendants. Results include `queue_wait_ms`. Closing the session stops its coordinator and subagents.
 - Worker stderr retained for error reports is limited to its last 8,192 characters. Error messages indicate when earlier stderr was truncated.
 - RPC stdout records are limited to 16 MiB each. An oversized record stops that worker and returns a protocol error instead of leaving its task waiting for completion.
 - A worker cannot start another prompt until an aborted prompt has settled. Task cancellation and deadlines dispose the worker process.
-- The parent extension captures at most the first 32,768 characters of investigation assistant text and 16,384 characters of synthesis assistant text. Clipped fallback or synthesis reports are marked. This does not limit the worker's conversation context or tool results.
-- The live parent widget keeps each worker's assigned goal and ID visible on a stable line while RPC events update a separate current-activity line. Streamed text updates are throttled to at most one widget refresh per second; state changes refresh immediately. Use `/cancel-worker <id>` to stop one worker without stopping the others.
-- Worker extension UI requests are proxied to the parent UI and parallel dialogs are queued. Disposing a worker dismisses its open dialog and skips its queued dialogs. While a proxied dialog is open, the parent emits `herdr:blocked` so the authoritative TUI integration reports that it is waiting for input.
-- For read-only tasks, select `"tools": ["read", "codemode", "tool_search"]` when allowed and instruct the worker not to make changes through scripts, shell commands, or discovered tools. Tool selection is not a read-only sandbox; `bash` permits writes. To allow `grep`, `find`, or `ls`, include them in `PI_DELEGATE_TOOLS` first. A reading and search configuration can use `PI_DELEGATE_TOOLS=read,grep,find,ls,codemode,tool_search`; enforce strict read-only access with permissions or a sandbox.
+- The parent extension captures at most the first 32,768 characters of investigation assistant text and 16,384 characters of synthesis assistant text. Clipped fallback or synthesis reports are marked. This does not limit the subagent's conversation context or tool results.
+- The live parent widget keeps each subagent's assigned goal and ID visible on a stable line while RPC events update a separate current-activity line. Streamed text updates are throttled to at most one widget refresh per second; state changes refresh immediately. Use `/cancel-worker <id>` to stop one subagent without stopping the others.
+- The parent UI queues subagent dialogs. When a worker process shuts down, the parent dismisses its open dialog and skips its queued dialogs. While a proxied dialog is open, the parent emits `herdr:blocked` so the authoritative TUI integration reports that it is waiting for input.
+- For read-only tasks, select `"tools": ["read", "codemode", "tool_search"]` when allowed and instruct the subagent not to make changes through scripts, shell commands, or discovered tools. Tool selection is not a read-only sandbox; `bash` permits writes. To allow `grep`, `find`, or `ls`, include them in `PI_DELEGATE_TOOLS` first. A reading and search configuration can use `PI_DELEGATE_TOOLS=read,grep,find,ls,codemode,tool_search`; enforce strict read-only access with permissions or a sandbox.

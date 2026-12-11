@@ -67,7 +67,7 @@ for (const workerDepth of [1, 2]) {
       if (workerDepth === 2) {
         assert.throws(
           () => routeTasks(context, [{ task: "nested", tools: ["delegate_tasks"] }], config),
-          /task tools must be a subset of the worker allowlist/,
+          /task tools must be a subset of the subagent allowlist/,
         );
       }
     });
@@ -88,7 +88,7 @@ for (const workerDepth of [1, 2]) {
       for (const name of ["write", "edit", "codemode", "tool_search", "delegate_tasks", "delegate_report"]) {
         assert.throws(
           () => routeTasks(context, [{ task: "excluded", tools: ["read", name] }], config),
-          /task tools must be a subset of the worker allowlist/,
+          /task tools must be a subset of the subagent allowlist/,
         );
       }
     });
@@ -98,7 +98,7 @@ for (const workerDepth of [1, 2]) {
 test("read-only guidance keeps codemode and tool_search without claiming tool subsets are a sandbox", () => {
   withWorkerEnvironment(0, undefined, () => {
     const guidelines = registeredTool().promptGuidelines.join("\n");
-    assert.match(guidelines, /For read-only tasks, include read, codemode, and tool_search when allowed by the worker allowlist/);
+    assert.match(guidelines, /For read-only tasks, include read, codemode, and tool_search when allowed by the subagent allowlist/);
     assert.match(guidelines, /Explicit PI_DELEGATE_TOOLS restrictions remain authoritative/);
     assert.match(guidelines, /must not make changes through scripts, shell commands, or discovered tools/);
     assert.match(guidelines, /Tool selection is not a read-only sandbox; bash permits writes/);

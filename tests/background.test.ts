@@ -126,7 +126,7 @@ test("a required question interrupts a wait and a reply resumes the same worker"
   writeFileSync(join(r.cwd, "ask-parent"), "");
   await r.execute({ tasks: [{ task: "ask before finishing" }] });
   const question = await r.wait(["w1"]);
-  assert.match(question.content[0].text, /Which fixture/);
+  assert.match(question.content[0].text, /Subagent w1 question .* \(waiting for reply\):\nWhich fixture/);
   const { id } = question.details.events[0];
   assert.equal((await r.status("w1")).details.jobs[0]?.status, "waiting for reply");
   assert.equal(r.messages.length, 0);

@@ -280,7 +280,7 @@ test("an aborted prompt cannot be followed until the old run settles", { timeout
   let oldSettled!: () => void;
   const settled = new Promise<void>((resolve) => { oldSettled = resolve; });
   const worker = fakeWorker("late-settle", {
-    ui: { notify: (message: string) => { if (message === "[delegate worker] old settled") oldSettled(); } },
+    ui: { notify: (message: string) => { if (message === "[Subagent] old settled") oldSettled(); } },
   });
   try {
     const first = worker.prompt("first", { signal: controller.signal });

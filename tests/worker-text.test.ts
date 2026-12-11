@@ -104,5 +104,5 @@ test("marks an investigation capture limit when synthesis fails", async () => {
   );
   assert.equal(result.ok, false);
   assert.match(result.output, /Synthesis failed: Synthesis failed/);
-  assert.match(result.output, /findings\n\n\[investigation text capture truncated; worker context unchanged\]/);
+  assert.match(result.output, /findings\n\n\[investigation text capture truncated; subagent context unchanged\]/);
 });

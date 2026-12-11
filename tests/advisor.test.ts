@@ -256,7 +256,7 @@ test("tier aliases route workers and higher advisors obey global and per-task to
     assert.deepEqual(route("fast", ["read", ADVISOR_TOOL]).advisorTiers, tiers.slice(1));
     process.env.PI_DELEGATE_TOOLS = "read";
     assert.equal(route("fast").advisorTiers, undefined);
-    assert.throws(() => route("fast", [ADVISOR_TOOL]), /subset of the worker allowlist/);
+    assert.throws(() => route("fast", [ADVISOR_TOOL]), /subset of the subagent allowlist/);
     process.env.PI_DELEGATE_TOOLS = `read,${ADVISOR_TOOL}`;
     assert.deepEqual(route("fast").advisorTiers, tiers.slice(1));
   });

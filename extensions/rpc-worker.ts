@@ -399,7 +399,7 @@ export function createRpcWorker(options: {
     const dialogSignal = dialogController.signal;
     const respond = (response: Record<string, unknown>) => respondToUiRequest(event.id, response, dialogSignal);
     const dialogOptions = { signal: dialogSignal, ...(timeout === undefined ? {} : { timeout }) };
-    const prefix = options.uiPrefix ? `[${options.uiPrefix}] ` : "[delegate worker] ";
+    const prefix = options.uiPrefix ? `[${options.uiPrefix}] ` : "[Subagent] ";
     const inputLabel = `${prefix}${event.title ?? "Waiting for input"}`;
     const invokeUiMethod = async () => {
       if (event.method === "select") {
