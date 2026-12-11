@@ -110,7 +110,7 @@ test("waiting parent releases active capacity but retains live capacity", { time
   }
 });
 
-test("manual pauses block root and child acquires until every hold ends", { timeout: 5000 }, async () => {
+test("manual pauses block new roots and children of paused parents",  { timeout: 5000 }, async () => {
   const coordinator = await createWorkerCoordinator({ maxActive: 3, maxLive: 6 });
   try {
     const first = await coordinator.acquire();
@@ -123,15 +123,15 @@ test("manual pauses block root and child acquires until every hold ends", { time
     const root = coordinator.acquire().then((slot) => { started++; return slot; });
     const child = coordinator.acquire(undefined, 2, first.token).then((slot) => { started++; return slot; });
     await resumeWorkerSlot(coordinator.endpoint, nested.token);
-    await resumeWorkerSlot(coordinator.endpoint, first.token);
-    await new Promise((resolve) => setTimeout(resolve, 30));
     assert.equal(started, 0);
+    await resumeWorkerSlot(coordinator.endpoint, first.token);
+    const childSlot = await child;
+    assert.equal(started, 1);
+    childSlot.release();
     second.release();
     const rootSlot = await root;
-    assert.equal(started, 1);
+    assert.equal(started, 2);
     rootSlot.release();
-    const childSlot = await child;
-    childSlot.release();
     nested.release();
     first.release();
   } finally {

@@ -365,7 +365,8 @@ export function createRpcWorker(options: {
 
   const handleUiRequest = async (event: any, receivedAt: number) => {
     const isDialog = dialogMethods.has(event.method);
-    if (!isDialog && options.dialogsOnly) return;
+    const isDelegateWidget = event.method === "setWidget" && event.widgetKey === "delegate-workers" && options.onDelegateWidget;
+    if (!isDialog && !isDelegateWidget && options.dialogsOnly) return;
     const ui = options.ui;
     if (!event.id || !ui || disposed) {
       if (event.id && isDialog) {

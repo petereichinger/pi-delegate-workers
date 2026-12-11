@@ -41,6 +41,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   const renderers = new Map<string, MessageRenderer>();
   const theme = { fg: (_color: string, text: string) => text, bg: (_color: string, text: string) => text } as Theme;
   const notifications: string[] = [];
+  const usageRecords: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
   const ctx = {
     cwd, hasUI: true,
     tools: [{ name: "bash" }, ...(process.platform === "win32" ? [{ name: "powershell" }] : [])],
@@ -65,6 +66,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
       if (["delegate_pause", "delegate_resume", "delegate_cancel"].includes(definition.name)) controls.set(definition.name, definition);
     },
     registerMessageRenderer: (name: string, renderer: MessageRenderer) => renderers.set(name, renderer),
+    appendUsage: (record: (typeof usageRecords)[number]) => usageRecords.push(record),
     sendMessage: (message: Omit<(typeof messages)[number], "options">, options: { triggerTurn: boolean }) => messages.push({ ...message, options }),
   } as unknown as ExtensionAPI);
   const stop = () => handlers.get("session_shutdown")!();
@@ -78,10 +80,11 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
     }
   });
   return {
-    cwd, messages, notifications, stop,
+    cwd, messages, notifications, usageRecords, stop,
+    settle: (aborted: boolean) => handlers.get("agent_settled")!({ type: "agent_settled", aborted }, ctx),
     start: () => handlers.get("session_start")!({ type: "session_start" }, ctx),
     status: (id?: string) => statusTool.execute("status-call", id === undefined ? {} : { id }, undefined, undefined, ctx),
-    wait: (ids?: string[], signal?: AbortSignal) => waitTool.execute("wait-call", ids === undefined ? {} : { ids }, signal, undefined, ctx),
+    wait: (ids?: string[], signal?: AbortSignal, until?: "any" | "all") => waitTool.execute("wait-call", { ...(ids === undefined ? {} : { ids }), ...(until === undefined ? {} : { until }) }, signal, undefined, ctx),
     control: (name: "pause" | "resume" | "cancel", id: string) => {
       const registered = controls.get(`delegate_${name}`);
       assert.ok(registered, `delegate_${name} must be registered`);
@@ -105,6 +108,56 @@ async function until(condition: () => boolean) {
   while (!condition()) await delay(20, undefined, { signal });
 }
 
+test("one submission can queue more than five tasks", async (t) => {
+  const r = runtime(t);
+  const { details } = await r.execute({ tasks: Array.from({ length: 7 }, (_, index) => ({ task: `task ${index + 1}` })) });
+  assert.deepEqual(details.ids, ["w1", "w2", "w3", "w4", "w5", "w6", "w7"]);
+  assert.deepEqual((await r.wait(details.ids)).details.ids, details.ids);
+});
+
+test("background usage is recorded at completion and not again on wait", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  await r.execute({ tasks: [{ task: "usage task" }] });
+  await until(() => r.messages.length === 1);
+  assert.equal(r.usageRecords.length, 1);
+  assert.equal(r.usageRecords[0]?.note, "w1");
+  assert.equal(r.usageRecords[0]?.usage.totalTokens, 14);
+  assert.equal(r.usageRecords[0]?.usage.cost.total, 0.06);
+  assert.equal((await r.wait()).usage, undefined);
+  assert.equal((await r.wait(["w1"])).usage, undefined);
+  assert.equal(r.usageRecords.length, 1);
+});
+
+test("aborting the parent run records usage from a finished worker pass", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  writeFileSync(join(r.cwd, "hold-synthesis"), "");
+  const log = join(r.cwd, "rpc-events.jsonl");
+  await r.execute({ tasks: [{ task: "cancel during synthesis" }] });
+  await until(() => existsSync(log) && readFileSync(log, "utf8").match(/"type":"prompt"/g)?.length === 2);
+  await r.settle(true);
+  await until(() => r.messages.length === 1);
+  assert.equal(r.messages[0]?.details.status, "cancelled");
+  assert.equal(r.usageRecords.length, 1);
+  assert.equal(r.usageRecords[0]?.usage.totalTokens, 7);
+});
+
+test("aborting the parent run cancels background jobs, including paused and queued jobs", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  await r.execute({ tasks: [{ task: "active task" }, { task: "queued task" }] });
+  await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")));
+  await r.settle(false);
+  assert.equal((await r.status("w2")).details.jobs[0]?.status, "queued");
+  await r.control("pause", "w1");
+  const signal = AbortSignal.timeout(6000);
+  while ((await r.status("w1")).details.jobs[0]?.status !== "paused") await delay(20, undefined, { signal });
+  await r.settle(true);
+  await until(() => r.messages.length === 2);
+  assert.deepEqual(r.messages.map((message) => message.details.status), ["cancelled", "cancelled"]);
+  assert.equal(r.usageRecords.length, 0);
+});
+
 test("fake RPC pause gates new launches and resume keeps the process and job", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   const records = () => existsSync(join(r.cwd, "rpc-events.jsonl"))
@@ -115,7 +168,7 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
     const signal = AbortSignal.timeout(6000);
     while (await status(id) !== expected) await delay(20, undefined, { signal });
   };
-  await r.execute({ mode: "background", tasks: [{ task: "first task" }] });
+  await r.execute({ tasks: [{ task: "first task" }] });
   await until(() => records().some((record) => record.type === "prompt"));
   const firstPid = records().find((record) => record.type === "prompt")!.pid;
   const pendingWait = assert.rejects(r.wait(["w1"]), /paus/i);
@@ -126,7 +179,7 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
   assert.equal((await r.control("pause", "w1")).details.status, "paused");
   assert.equal(records().filter((record) => record.pid === firstPid && record.type === "abort").length, 1);
   await assert.rejects(r.wait(["w1"]), /paus/i);
-  await r.execute({ mode: "background", tasks: [{ task: "second task" }] });
+  await r.execute({ tasks: [{ task: "second task" }] });
   assert.equal(await status("w2"), "queued");
   await delay(200);
   const queued = (await r.status("w2")).details.jobs[0];
@@ -136,12 +189,6 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
   const skipped = await r.wait();
   assert.deepEqual([...skipped.details.skippedIds].sort(), ["w1", "w2"]);
   await assert.rejects(r.wait(["w2"]), /paus/i);
-  await assert.rejects(r.execute({ tasks: [{ task: "blocking task" }] }), (error: Error) => {
-    assert.match(error.message, /resume/i);
-    assert.match(error.message, /cancel/i);
-    assert.match(error.message, /background/i);
-    return true;
-  });
   assert.equal(r.messages.length, 0);
 
   assert.equal((await r.control("resume", "w1")).details.status, "resuming");
@@ -156,34 +203,72 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
   assert.equal(await status("w1"), "ok");
 });
 
-test("an in-flight wait for a queued job rejects when another job pauses", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+test("an in-flight wait for a queued job returns skipped when another job pauses", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ mode: "background", tasks: [{ task: "first task" }, { task: "second task" }] });
+  await r.execute({ tasks: [{ task: "first task" }, { task: "second task" }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")) && readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").includes('"type":"prompt"'));
   assert.equal((await r.status("w2")).details.jobs[0]?.status, "queued");
-  const waiting = assert.rejects(r.wait(["w2"]), /paus/i);
+  const waiting = r.wait(["w2"], undefined, "any");
   assert.equal((await r.control("pause", "w1")).details.status, "pausing");
-  await waiting;
+  assert.deepEqual((await waiting).details.skippedIds, ["w2"]);
 });
 
-test("a pause cannot strand a blocking batch that has already started", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+test("a pause does not guard a queued submission", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ mode: "background", tasks: [{ task: "first task" }] });
+  await r.execute({ tasks: [{ task: "first task" }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")));
-  const blocking = r.execute({ tasks: [{ task: "blocking task" }] });
+  await r.execute({ tasks: [{ task: "queued task" }] });
   const signal = AbortSignal.timeout(6000);
   while ((await r.status("w2")).details.jobs[0]?.status !== "queued") await delay(20, undefined, { signal });
-  await assert.rejects(r.control("pause", "w1"), /blocking delegation is in progress/);
+  assert.equal((await r.control("pause", "w1")).details.status, "pausing");
+  await assert.rejects(r.wait(["w2"]), /paus/i);
   await r.control("cancel", "w1");
   writeFileSync(join(r.cwd, "release-workers"), "");
-  assert.match((await blocking).content[0].text, /status: ok/);
+  assert.match((await r.wait(["w2"])).content[0].text, /status: ok/);
+});
+
+test("wait any returns completed jobs and leaves eligible jobs pending", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  const log = join(r.cwd, "rpc-events.jsonl");
+  await r.execute({ tasks: [{ task: "first task" }, { task: "second task" }] });
+  await until(() => existsSync(log) && readFileSync(log, "utf8").includes('"type":"prompt"'));
+  const firstPid = JSON.parse(readFileSync(log, "utf8").split("\n")[0]!).pid;
+  const waiting = r.wait(["w1", "w2"], undefined, "any");
+  writeFileSync(join(r.cwd, `release-${firstPid}`), "");
+  const result = await waiting;
+  assert.deepEqual(result.details.ids, ["w1"]);
+  assert.deepEqual(result.details.pendingIds, ["w2"]);
+  assert.match(result.content[0].text, /status: ok/);
+  const controller = new AbortController();
+  const cancelledWait = assert.rejects(r.wait(undefined, controller.signal, "any"), /abort/i);
+  controller.abort();
+  await cancelledWait;
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  await until(() => r.messages.length === 2);
+  const remaining = await r.wait(undefined, undefined, "any");
+  assert.deepEqual(remaining.details.ids, ["w2"]);
+  assert.deepEqual((await r.wait()).details.ids, []);
+});
+
+test("wait any skips paused and blocked jobs without reporting them pending", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  await r.execute({ tasks: [{ task: "first task" }, { task: "second task" }] });
+  const log = join(r.cwd, "rpc-events.jsonl");
+  await until(() => existsSync(log) && readFileSync(log, "utf8").includes('"type":"prompt"'));
+  await r.control("pause", "w1");
+  const signal = AbortSignal.timeout(6000);
+  while ((await r.status("w1")).details.jobs[0]?.status !== "paused") await delay(20, undefined, { signal });
+  const result = await r.wait(["w1", "w2"], undefined, "any");
+  assert.deepEqual(result.details.ids, []);
+  assert.deepEqual([...result.details.skippedIds].sort(), ["w1", "w2"]);
+  assert.deepEqual(result.details.pendingIds ?? [], []);
 });
 
 test("fake RPC cancellation is permanent while paused or queued to resume", { skip: process.platform === "win32", timeout: 15000 }, async (t) => {
   for (const queuedResume of [false, true]) {
     await t.test(queuedResume ? "resuming" : "paused", async (t) => {
       const r = runtime(t, {}, true);
-      await r.execute({ mode: "background", tasks: [{ task: "first task" }] });
+      await r.execute({ tasks: [{ task: "first task" }] });
       await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")) && readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").includes('"type":"prompt"'));
       assert.equal((await r.control("pause", "w1")).details.status, "pausing");
       const signal = AbortSignal.timeout(6000);
@@ -194,7 +279,7 @@ test("fake RPC cancellation is permanent while paused or queued to resume", { sk
         assert.equal((await resume).details.status, "resuming");
         assert.equal((await cancel).details.status, "cancelling");
       } else {
-        await r.execute({ mode: "background", tasks: [{ task: "after cancel" }] });
+        await r.execute({ tasks: [{ task: "after cancel" }] });
         assert.equal((await r.status("w2")).details.jobs[0]?.status, "queued");
         assert.equal((await r.control("cancel", "w1")).details.status, "cancelling");
         writeFileSync(join(r.cwd, "release-workers"), "");
@@ -214,7 +299,7 @@ test("fake RPC restarts interrupted synthesis in the same process", { skip: proc
   const records = () => existsSync(join(r.cwd, "rpc-events.jsonl"))
     ? readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { pid: number; type: string; message?: string })
     : [];
-  await r.execute({ mode: "background", tasks: [{ task: "synthesis task" }] });
+  await r.execute({ tasks: [{ task: "synthesis task" }] });
   await until(() => records().filter((record) => record.type === "prompt").length === 2);
   assert.equal((await r.control("pause", "w1")).details.status, "pausing");
   const signal = AbortSignal.timeout(6000);
@@ -232,7 +317,7 @@ test("fake RPC restarts interrupted synthesis in the same process", { skip: proc
 
 test("fake RPC deadline expires while paused", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ mode: "background", tasks: [{ task: "deadline task", timeoutMs: 1200 }] });
+  await r.execute({ tasks: [{ task: "deadline task", timeoutMs: 1200 }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")) && readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").includes('"type":"prompt"'));
   assert.equal((await r.control("pause", "w1")).details.status, "pausing");
   const signal = AbortSignal.timeout(6000);
@@ -246,7 +331,7 @@ test("fake RPC deadline expires while paused", { skip: process.platform === "win
 test("a paused worker that exits reports an error without a resume request", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   const log = join(r.cwd, "rpc-events.jsonl");
-  await r.execute({ mode: "background", tasks: [{ task: "exit while paused" }] });
+  await r.execute({ tasks: [{ task: "exit while paused" }] });
   await until(() => existsSync(log) && readFileSync(log, "utf8").includes('"type":"prompt"'));
   const { pid } = JSON.parse(readFileSync(log, "utf8").split("\n")[0]!);
   await r.control("pause", "w1");

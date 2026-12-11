@@ -146,7 +146,7 @@ export async function createWorkerCoordinator(limits: {
       const index = queue.findIndex((request) => {
         if (request.socket.destroyed) return false;
         if (request.resume) return leases.has(request.resume.token);
-        if (manualHolds.size > 0) return false;
+        if (request.parent ? manualHolds.has(request.parent) : manualHolds.size > 0) return false;
         if (leases.size >= limits.maxLive) return false;
         if (request.depth === 1 && maxDepth === 2 && liveRootCount() >= limits.maxLive - 1) return false;
         return !request.parent || leases.has(request.parent.token);

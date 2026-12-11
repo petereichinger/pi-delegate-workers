@@ -1,5 +1,7 @@
 # Worker pause and resume plan
 
+This is the original design. See [the README](../../README.md#cancel-pause-and-resume-jobs) for current behavior; top-level delegation no longer has a blocking mode.
+
 Pause aborts the current turn and keeps the worker process and its in-memory Pi session. Resume starts a new turn in the same session and keeps the job ID. It does not resume an interrupted tool call or undo side effects. A pause request starts interruption immediately, but the job becomes `paused` only after Pi confirms that the turn has settled and the coordinator releases its active slot.
 
 ## Scope and controls

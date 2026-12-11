@@ -153,6 +153,7 @@ test("nested worker widget updates stay under their parent and clear on completi
     ctx, new Map(),
     { task: "parent", profile: "balanced", modelSetSource: "none" }, "w1",
     {
+      background: true,
       uiDialogQueue: createRpcUiDialogQueue(),
       reportInputStatus: () => undefined,
       createWorker: (options) => createRpcWorker({
@@ -185,12 +186,13 @@ test("background agents forward dialogs through the shared queue without changin
     { task: "requires approval", profile: "balanced", modelSetSource: "none" }, "w1",
     {
       background: true,
+      maxDepth: 2,
       uiDialogQueue: queue,
       reportInputStatus: (active) => { statuses.push(active); },
       createWorker: (options) => {
         assert.equal(options.uiDialogQueue, queue);
-        assert.equal(options.maxDepth, 1);
-        assert.equal(options.tools.includes("delegate_tasks"), false);
+        assert.equal(options.maxDepth, 2);
+        assert.equal(options.tools.includes("delegate_tasks"), true);
         assert.equal(options.enforceTools, true);
         return createRpcWorker({
           ...options,

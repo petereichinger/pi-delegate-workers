@@ -11,7 +11,13 @@ const finish = (text) => {
   if (!active) return;
   active = false;
   send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text } });
-  send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }], stopReason: "stop" } });
+  send({ type: "message_end", message: {
+    role: "assistant", content: [{ type: "text", text }], stopReason: "stop",
+    usage: {
+      input: 5, output: 2, cacheRead: 0, cacheWrite: 0, totalTokens: 7,
+      cost: { input: 0.01, output: 0.02, cacheRead: 0, cacheWrite: 0, total: 0.03 },
+    },
+  } });
   send({ type: "agent_end", messages: [] });
   send({ type: "agent_settled" });
 };
@@ -27,7 +33,10 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (prompts === 1) {
       send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial evidence" } });
       timer = setInterval(() => {
-        if (existsSync("release-workers")) { clearInterval(timer); finish("investigation evidence"); }
+        if (existsSync("release-workers") || existsSync(`release-${process.pid}`)) {
+          clearInterval(timer);
+          finish("investigation evidence");
+        }
       }, 20);
     } else if (prompts === 2 && existsSync("hold-synthesis")) {
       send({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial synthesis evidence" } });

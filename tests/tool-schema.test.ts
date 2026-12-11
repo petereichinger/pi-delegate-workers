@@ -35,14 +35,14 @@ function withWorkerEnvironment(parentDepth: number, tools: string | undefined, r
   }
 }
 
-function registeredTool() {
+function registeredTool(name = "delegate_tasks") {
   let tool: any;
   delegateWorkersExtension({
     on: () => undefined,
     registerCommand: () => undefined,
     registerMessageRenderer: () => undefined,
     registerTool: (registered: { name: string }) => {
-      if (registered.name === "delegate_tasks") tool = registered;
+      if (registered.name === name) tool = registered;
     },
   } as any);
   return tool;
@@ -144,21 +144,33 @@ test("delegate_tasks accepts structured tasks without a legacy string adapter", 
     const tool = registeredTool();
     assert.equal(tool.prepareArguments, undefined);
     assert.equal(Check(tool.parameters, { tasks: [{ task: "inspect" }] }), true);
+    assert.equal(Check(tool.parameters, { tasks: Array.from({ length: 12 }, () => ({ task: "inspect" })) }), true);
+    assert.equal(Check(tool.parameters, { tasks: [] }), false);
     assert.equal(Check(tool.parameters, { tasks: ["inspect"] }), false);
+  });
+});
+
+test("delegate_wait validates its optional completion condition", () => {
+  withWorkerEnvironment(0, undefined, () => {
+    const { parameters } = registeredTool("delegate_wait");
+    assert.equal(parameters.properties.until.type, "string");
+    assert.deepEqual([...parameters.properties.until.enum].sort(), ["all", "any"]);
+    assert.equal(Check(parameters, {}), true);
+    assert.equal(Check(parameters, { ids: ["w1"], until: "any" }), true);
+    assert.equal(Check(parameters, { until: "all" }), true);
+    assert.equal(Check(parameters, { until: "unknown" }), false);
   });
 });
 
 test("delegate_tasks validates optional string enums", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { parameters } = registeredTool();
-    const { tasks, mode } = parameters.properties;
+    const { tasks } = parameters.properties;
     assert.equal(parameters.properties.commands, undefined);
-    for (const schema of [tasks.items.properties.profile, mode]) {
-      assert.equal(schema.type, "string");
-      assert.ok(Array.isArray(schema.enum));
-    }
-    assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "fast" }], mode: "background" }), true);
+    assert.equal(parameters.properties.mode, undefined);
+    assert.equal(tasks.items.properties.profile.type, "string");
+    assert.ok(Array.isArray(tasks.items.properties.profile.enum));
+    assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "fast" }] }), true);
     assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "unknown" }] }), false);
-    assert.equal(Check(parameters, { tasks: [{ task: "inspect" }], mode: "unknown" }), false);
   });
 });

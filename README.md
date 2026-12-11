@@ -2,7 +2,7 @@
 
 A local pi package that adds a `delegate_tasks` tool for model-directed delegation.
 
-The agent decides what to delegate from normal prompts. Tasks run in `pi --mode rpc` workers and return compact summaries. Workers can run in parallel, either blocking or in the background.
+The agent decides what to delegate from normal prompts. Tasks run in `pi --mode rpc` workers and return compact summaries. Top-level tasks always launch in the background; `delegate_wait` collects their results. Depth-one workers can delegate nested tasks inline and wait for them before continuing.
 
 ## What it does
 
@@ -11,7 +11,7 @@ The agent decides what to delegate from normal prompts. Tasks run in `pi --mode 
 - `delegate_cancel`, `delegate_pause`, and `delegate_resume` for main-agent job control; `/cancel-worker 13` also cancels the job shown as `w13` in the live widget
 - optional deadlines starting when a job launches; jobs have no timeout by default
 - session-wide coordinator queues jobs across overlapping calls and limits concurrent execution
-- one-level nested delegation by default, with a shared coordinator and descendant cancellation
+- nested delegation by default, with a shared coordinator and descendant cancellation
 - per-profile model and thinking level configuration
 - ordered model tiers with blocking, tool-free advisor consultations for eligible workers
 - persistent `/advisor` selection for the parent agent without changing its session model
@@ -31,6 +31,8 @@ The parent agent selects profiles using this rubric:
 - `deep` — architecture, security, migrations, and ambiguous root causes
 
 ## Install
+
+Requires Pi 1.8.0 or later.
 
 From a checkout:
 
@@ -149,20 +151,22 @@ Use a normal prompt, for example: “Run `yarn testBlabla` in the background whi
 
 ## Tool usage
 
-The agent calls `delegate_tasks` with structured agent tasks. It waits for results unless it selects `"mode": "background"`. For example:
+The agent calls `delegate_tasks` with structured agent tasks. Top-level calls always launch tasks in the background and return IDs immediately. There is no `mode` field:
 
 ```json
 {
-  "mode": "background",
   "tasks": [{ "task": "Review the config change without editing files", "profile": "fast" }]
 }
 ```
 
-- Background jobs survive cancellation of the parent turn. Switching sessions, reloading, or exiting cancels them. Each job posts a status notification immediately. Its result enters the originating session when Pi can append it without interrupting an active turn. Completion does not start a new model turn. Background agent usage is recorded with its result, not added to Pi’s built-in usage totals.
-- Background agents can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue with blocking worker dialogs. Other worker UI requests are not forwarded in background mode. Background agents cannot delegate further.
+Depth-one workers can call `delegate_tasks` to run nested work inline. They wait for nested results, and yield their active slot while children run. Depth-two workers cannot delegate.
+
+- Aborting an active parent run (for example, with Escape) cancels its session's running, queued, and paused jobs. Escape does not cancel jobs when the parent is idle; use `/cancel-worker <id>` then. Switching sessions, reloading, or exiting also cancels jobs.
+- Each job posts a status notification immediately. Its result enters the originating session when Pi can append it without interrupting an active turn. Completion does not start a new model turn. Pi adds each background job's reported usage to the session totals when it ends, even if nobody calls `delegate_wait`. The `/session` breakdown groups this usage under `delegate-workers/background` because it can include tool and compaction usage.
+- Workers can open confirmation, selection, text input, and editor dialogs in the parent UI. These dialogs share a queue. Other worker UI requests are not forwarded.
 - In Pi’s terminal UI, agent jobs show their status and statistics plus up to three rows of output. Use Pi’s tool output shortcut (`Ctrl+O` by default) to expand or collapse the results. The model still receives the full result, subject to the existing output limits.
 
-A blocking batch can use this form:
+A call can include multiple tasks:
 
 ```json
 {
@@ -193,7 +197,7 @@ Each worker starts with the resolved profile on its command line:
 pi --mode rpc --no-session --model provider/model --thinking medium --tools ...
 ```
 
-The same model and thinking level are used for investigation and the worker's synthesis pass. If either pass fails (for example, because the provider rejects the request at its usage limit), the result reports `error`, identifies the failed pass, and includes available findings. The worker skips synthesis if investigation fails. For blocking calls, usage from both passes, nested worker tools, and worker compaction is aggregated into the `delegate_tasks` tool result. Pi includes it in the parent session footer, `/session`, and RPC session totals.
+The same model and thinking level are used for investigation and the worker's synthesis pass. If either pass fails (for example, because the provider rejects the request at its usage limit), the result reports `error`, identifies the failed pass, and includes available findings. The worker skips synthesis if investigation fails. Top-level calls append reported usage to parent session totals, including nested worker tools and worker compaction.
 
 ### Consult an advisor
 
@@ -228,21 +232,22 @@ The main agent can call these top-level tools with a direct job ID, for example 
 
 Repeated valid requests return the current state without repeating the action. Unsupported, finished, and unknown jobs are distinguished from accepted requests. Use `delegate_status` or the live widget to check the state.
 
-Once a manually paused worker settles and releases its active slot, no new jobs launch until all manually paused workers resume and get active slots, or end. Background submissions can still queue, and already running jobs continue. Resumes get active capacity before queued launches. Automatic slot release and reacquisition for nested delegation is unchanged. A paused worker also retains its live-process capacity. Its deadline continues to run, including while it waits to resume. Paused jobs do not survive a session switch, reload, worker crash, or exit.
+Once a manually paused worker releases its active slot, new top-level jobs wait until all manually paused workers resume or end. Other running workers and their children can continue. Resumes get active capacity before queued top-level launches. A paused worker also retains its live-process capacity. Its deadline continues to run, including while it waits to resume. Paused jobs do not survive a session switch, reload, worker crash, or exit.
 
-To prevent deadlock, blocking delegation is rejected while any job is pausing or paused, and pause is rejected while a blocking batch is in flight.
+Resuming waits for interrupted nested calls to settle before the worker starts a new turn.
 
 ### Wait for job results
 
-Use `delegate_wait` after doing work in parallel with background jobs. Call it with `{}` to wait for direct jobs that are queued or running at the time of the call. While a worker is pausing or paused and needs user action to resume, it skips and reports those workers and queued launches. This also returns recent background results that `delegate_wait` has not yet returned, so jobs that finished early are not missed. Jobs submitted later are not included.
+By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }` to return results that are already available, or wait for the first completion. Set `ids` to select specific jobs. Without `ids`, the tool selects direct jobs queued or running when the wait starts, plus finished results not yet collected. Jobs submitted later are not included.
 
-Use `{ "ids": ["w1", "w3"] }` to wait for only those jobs, including jobs that already finished. An unknown ID or an explicit wait for a pausing or paused job, or for a queued launch blocked by one, is an error. If a selected job becomes blocked during a wait, the tool returns control without cancelling jobs or marking unreturned results as collected. Finished results are available for the last 50 jobs in the session. The tool returns full results, including failures, cancellations, and timeouts. Cancelling the wait does not cancel the jobs.
+With `until: "any"`, the result lists pending jobs in `pendingIds` and reports any paused, pausing, or blocked jobs in `skippedIds`, even if explicitly selected. The wait returns without results if all selected jobs are blocked. With the default `until: "all"`, an explicit selection of a paused or blocked job is an error. If a selected job becomes blocked during a wait for all, the wait returns control with an error without collecting results.
+
+Finished results are available by ID for the last 50 jobs in the session. The tool returns full results, including failures, cancellations, and timeouts. Cancelling only the wait does not cancel the jobs. Aborting the parent run also cancels its jobs.
 
 ## Environment settings
 
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
 - `PI_DELEGATE_TOOLS` — comma-separated worker tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible worker consultations.
-- `PI_DELEGATE_MAX_WORKERS` — maximum agent tasks per batch (default: `5`)
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including workers that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
 - `PI_DELEGATE_MAX_DEPTH` — maximum delegation depth: `2` (default; allow one nested level) or `1` (disable nesting)

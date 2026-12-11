@@ -55,6 +55,21 @@ test("nested tool waits for sibling work, delegates through the shared coordinat
     assert.equal(result.details.taskCount, 1);
     assert.equal(result.details.failedTasks, 1);
     assert.match(result.content[0].text, /child/);
+    handlers.get("tool_execution_end")!({ toolCallId: "delegate", toolName: "delegate_tasks" });
+
+    const blockerPending = coordinator.acquire(AbortSignal.timeout(3000), 2, slot.token);
+    const controller = new AbortController();
+    let childQueued!: () => void;
+    const queued = new Promise<void>((resolve) => { childQueued = resolve; });
+    context.ui.setWidget = (_key: string, lines?: string[]) => {
+      if (lines?.some((line) => line.includes("interrupt child"))) childQueued();
+    };
+    const interrupted = tool.execute("interrupt", { tasks: [{ task: "interrupt child" }] }, controller.signal, undefined, context);
+    const blocker = await blockerPending;
+    await queued;
+    controller.abort();
+    blocker.release();
+    assert.equal((await interrupted).details.cancelledTasks, 1);
     await yieldWorkerSlot(coordinator.endpoint, slot.token);
     await resumeWorkerSlot(coordinator.endpoint, slot.token);
   } finally {
