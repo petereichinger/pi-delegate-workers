@@ -1,9 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { Usage } from "@earendil-works/pi-ai";
+import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { ADVISOR_TIERS_ENV } from "./advisor.ts";
 import type { DelegateTierConfig, ThinkingLevel } from "./config.ts";
 import type { RpcUiDialogQueue } from "./ui-dialog-queue.ts";
+import { openWorkerHistory } from "./worker-history.ts";
+import { READ_ONLY_TOOLS } from "./worker-roles.ts";
 
 export type RpcEvent = any;
 
@@ -235,6 +238,8 @@ export type WorkerRoutingOptions = {
   enforceTools?: boolean;
   nestedDelegation?: boolean;
   consultation?: boolean;
+  readOnly?: boolean;
+  history?: { path: string; directory: string };
 };
 
 function removeOptions(args: string[], names: string[]): string[] {
@@ -257,7 +262,13 @@ export function buildWorkerArgs(
   tools: string[],
   routing: WorkerRoutingOptions = {},
 ): string[] {
+  if (routing.readOnly && (!tools.length || tools.some((tool) => !READ_ONLY_TOOLS.includes(tool)))) {
+    throw new Error("A read-only worker requires an allowlist of built-in file inspection tools");
+  }
   let extraArgs = splitExtraArgs(process.env.PI_DELEGATE_EXTRA_ARGS);
+  if (routing.readOnly) extraArgs = extraArgs.includes("--offline") ? ["--offline"] : [];
+  extraArgs = removeOptions(extraArgs, ["--mode", "--session", "--session-id", "--session-dir", "--fork"])
+    .filter((arg) => !["--no-session", "--continue", "-c", "--resume", "-r"].includes(arg));
   if (routing.enforceTools || routing.nestedDelegation || routing.consultation) {
     extraArgs = removeOptions(extraArgs, ["--tools", "-t"]);
   }
@@ -268,8 +279,11 @@ export function buildWorkerArgs(
     extraArgs = removeOptions(extraArgs, ["--thinking"]);
   }
 
-  const args = ["--mode", "rpc", "--no-session", "--tools", tools.join(",")];
-  if (routing.nestedDelegation || routing.consultation) args.push("--extension", fileURLToPath(new URL("./index.ts", import.meta.url)));
+  const args = ["--mode", "rpc", ...(routing.history
+    ? ["--session", routing.history.path, "--session-dir", routing.history.directory]
+    : ["--no-session"]), "--tools", tools.join(",")];
+  if (routing.readOnly) args.push("--no-extensions", "--no-mcp");
+  else if (routing.nestedDelegation || routing.consultation) args.push("--extension", fileURLToPath(new URL("./index.ts", import.meta.url)));
   args.push(...extraArgs);
   if (typeof routing.model === "string") {
     args.push("--model", routing.model);
@@ -286,6 +300,8 @@ export function createRpcWorker(options: {
   model?: string | null;
   thinkingLevel?: ThinkingLevel | null;
   enforceTools?: boolean;
+  readOnly?: boolean;
+  history?: SessionMessageEntry["message"][];
   coordinatorEndpoint?: string;
   advisorTiers?: DelegateTierConfig[];
   workerToken?: string;
@@ -305,12 +321,15 @@ export function createRpcWorker(options: {
   ) => ChildProcessWithoutNullStreams;
 }): RpcWorker {
   const bin = process.env.PI_DELEGATE_PI_BIN || "pi";
-  const proc = (options.spawnWorker ?? spawn)(
+  const history = options.history?.length ? openWorkerHistory(options.cwd, options.history) : undefined;
+  const start = () => (options.spawnWorker ?? spawn)(
     bin,
     buildWorkerArgs(options.tools, {
       model: options.model,
       thinkingLevel: options.thinkingLevel,
       enforceTools: options.enforceTools,
+      readOnly: options.readOnly,
+      history,
       nestedDelegation: options.maxDepth === 2 && options.workerDepth === 1 && options.tools.includes("delegate_tasks"),
       consultation: !!options.coordinatorEndpoint && !!options.advisorTiers?.length,
     }),
@@ -328,6 +347,14 @@ export function createRpcWorker(options: {
       } } : {}),
     }
   );
+  let proc: ChildProcessWithoutNullStreams;
+  try {
+    proc = start();
+  } catch (error) {
+    history?.dispose();
+    throw error;
+  }
+  if (history) proc.once("close", history.dispose);
 
   let disposed = false;
   let awaitingAbortedSettle: string | undefined;

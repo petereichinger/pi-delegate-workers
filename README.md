@@ -6,7 +6,7 @@ The parent agent decides what to delegate from normal prompts. Each subagent run
 
 ## What it does
 
-- `delegate_tasks` with parent-agent-selected `fast`, `balanced`, or `deep` profiles
+- `delegate_tasks` with independent worker roles and `fast`, `balanced`, or `deep` profiles
 - background jobs return IDs immediately and report results separately as they finish; `delegate_wait` collects their results when needed
 - `delegate_steer` and `delegate_reply` for parent-to-subagent messages; `delegate_report` for direct subagents
 - `delegate_cancel`, `delegate_pause`, and `delegate_resume` for main-agent job control; `/cancel-worker 13` also cancels the job shown as `w13` in the live widget
@@ -156,7 +156,7 @@ The agent calls `delegate_tasks` with structured tasks. Top-level calls always l
 
 ```json
 {
-  "tasks": [{ "task": "Review the config change without editing files", "profile": "fast" }]
+  "tasks": [{ "task": "Review the config change", "role": "reviewer", "profile": "fast" }]
 }
 ```
 
@@ -173,11 +173,12 @@ A call can include multiple tasks:
 ```json
 {
   "tasks": [
-    { "task": "Locate the auth middleware without making changes", "profile": "fast", "tools": ["read", "codemode", "tool_search"] },
-    { "task": "Trace token refresh failures", "profile": "balanced" },
-    { "task": "Review migration safety", "profile": "deep" },
+    { "task": "Locate the auth middleware", "role": "reviewer", "profile": "fast", "tools": ["read", "grep"] },
+    { "task": "Continue tracing token refresh failures", "role": "investigator", "profile": "balanced" },
+    { "task": "Implement the migration we discussed", "role": "implementer", "profile": "deep" },
     {
       "task": "Run an independent cross-model review",
+      "role": "reviewer",
       "profile": "deep",
       "modelSet": "diverse",
       "timeoutMs": 1800000
@@ -187,13 +188,24 @@ A call can include multiple tasks:
 }
 ```
 
+Choose a `role` by whether the task needs the parent conversation and whether it may edit files:
+
+| Role | Conversation | Workspace access |
+| --- | --- | --- |
+| 󰅩 `implementer` | Fork | Read/write |
+| 󰣪 `builder` (default) | Fresh | Read/write |
+| 󰍉 `investigator` | Fork | Read-only |
+| 󰢨 `reviewer` | Fresh | Read-only |
+
+A fork takes a snapshot of the calling agent's active conversation at submission, before the assistant message that called `delegate_tasks`. This keeps completed tool results but excludes that call and its siblings. The worker receives the conversation as projected by Pi, including any compaction summaries, not the parent's system prompt or extension state. Its private temporary session file is removed after the process closes. Fresh workers get no parent history. `sharedContext`, if set, goes to every worker regardless of role.
+
 The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out to infer it from the active parent model. Empty or whitespace-only values also use automatic routing. A non-empty task model set overrides automatic routing only for that task; unknown names are rejected. Tasks must use the structured object format shown above.
 
 `timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the subagent is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 
-`tools` is an optional non-empty array of distinct tool names for one task. It must be a subset of `PI_DELEGATE_TOOLS` (or the default `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks,consult_advisor` for eligible depth-one subagents; depth-two subagents cannot delegate, and `consult_advisor` is available only where a higher tier exists). For read-only tasks, use `"tools": ["read", "codemode", "tool_search"]` when all three tools are in the subagent allowlist. Do not exclude `codemode` or `tool_search` just because the task is read-only. Add `bash` only when command access is needed. Explicit tool restrictions remain authoritative; no tools are added automatically. `codemode` runs JavaScript scripts that call available tools; `tool_search` finds and declares deferred tools, such as MCP tools. Both are available by default at either depth. To allow file search tools (`grep`, `find`, or `ls`) in a subset, first add them to `PI_DELEGATE_TOOLS`. Omitting `tools` preserves the current subagent behavior.
+`tools` is an optional non-empty array of distinct tool names. It narrows the role's tool allowlist. Read-only roles have only Pi's built-in `read`, `grep`, `find`, and `ls` tools. They cannot run shell commands, load extensions or MCP tools, or delegate. This restricts what the agent can do; it is not an OS filesystem sandbox. An explicit `PI_DELEGATE_TOOLS` narrows this list further. Write roles use the normal `PI_DELEGATE_TOOLS` defaults and can use `grep`, `find`, or `ls` if those names are explicitly enabled.
 
-The extension passes the resolved settings to the worker process:
+The extension passes the resolved settings to the worker process. A fork uses `--session` with the private snapshot instead of `--no-session`. If no model is passed on the CLI, Pi can restore a forked conversation's last model.
 
 ```bash
 pi --mode rpc --no-session --model provider/model --thinking medium --tools ...
@@ -227,7 +239,7 @@ Both parent and subagent consultations send the question and bounded recent text
 
 ### Query job status
 
-The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot of direct jobs, not nested jobs. It includes the job ID, state, a short label, and progress or the current tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
+The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot of direct jobs, not nested jobs. It includes the job ID, role, state, a short label, and progress or the current tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
 
 Lookup by ID also covers the last 50 finished jobs in the current session. Session switches and reloads clear this history. A missing ID does not imply the job is still running.
 
@@ -260,10 +272,10 @@ Finished results are available by ID for the last 50 jobs in the session. The to
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
 - `PI_DELEGATE_MAX_DEPTH` — maximum delegation depth: `2` (default; allow one nested level) or `1` (disable nesting)
-- `PI_DELEGATE_EXTRA_ARGS` — additional worker CLI arguments
+- `PI_DELEGATE_EXTRA_ARGS` — additional CLI arguments for write roles; read-only roles only accept `--offline` from this setting
 - `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH` — internal: inherited by workers to use the parent's coordinator; do not set them manually
 
-When a resolved profile controls the model or thinking level, conflicting `--provider`, `--model`, and `--thinking` entries are removed from `PI_DELEGATE_EXTRA_ARGS`. When a task specifies `tools`, conflicting `--tools` entries are also removed so extra arguments cannot widen its subset. Other extra arguments remain.
+When a resolved profile controls the model or thinking level, conflicting `--provider`, `--model`, and `--thinking` entries are removed from `PI_DELEGATE_EXTRA_ARGS`. Worker mode and session selection flags are ignored. When the task or launcher controls the tool list, conflicting `--tools` entries are removed so extra arguments cannot widen it.
 
 ## Notes
 
@@ -273,6 +285,5 @@ When a resolved profile controls the model or thinking level, conflicting `--pro
 - RPC stdout records are limited to 16 MiB each. An oversized record stops that worker and returns a protocol error instead of leaving its task waiting for completion.
 - A worker cannot start another prompt until an aborted prompt has settled. Task cancellation and deadlines dispose the worker process.
 - The parent extension captures at most the first 32,768 characters of investigation assistant text and 16,384 characters of synthesis assistant text. Clipped fallback or synthesis reports are marked. This does not limit the subagent's conversation context or tool results.
-- The live parent widget keeps each subagent's assigned goal and ID visible on a stable line while RPC events update a separate current-activity line. Streamed text updates are throttled to at most one widget refresh per second; state changes refresh immediately. Use `/cancel-worker <id>` to stop one subagent without stopping the others.
+- The live parent widget keeps each subagent's state icon, ID, role icon and label, profile, and assigned goal on one line while RPC events update a separate current-activity line. Streamed text updates are throttled to at most one widget refresh per second; state changes refresh immediately. Use `/cancel-worker <id>` to stop one subagent without stopping the others.
 - The parent UI queues subagent dialogs. When a worker process shuts down, the parent dismisses its open dialog and skips its queued dialogs. While a proxied dialog is open, the parent emits `herdr:blocked` so the authoritative TUI integration reports that it is waiting for input.
-- For read-only tasks, select `"tools": ["read", "codemode", "tool_search"]` when allowed and instruct the subagent not to make changes through scripts, shell commands, or discovered tools. Tool selection is not a read-only sandbox; `bash` permits writes. To allow `grep`, `find`, or `ls`, include them in `PI_DELEGATE_TOOLS` first. A reading and search configuration can use `PI_DELEGATE_TOOLS=read,grep,find,ls,codemode,tool_search`; enforce strict read-only access with permissions or a sandbox.

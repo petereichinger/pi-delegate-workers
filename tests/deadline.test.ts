@@ -34,7 +34,7 @@ test("deadline expires during investigation and disposes the worker", async () =
   const result = await runTask(
     ctx,
     new Map(),
-    { task: "slow investigation", profile: "balanced", modelSetSource: "none", timeoutMs: 20 },
+    { task: "slow investigation", profile: "balanced", role: "builder", modelSetSource: "none", timeoutMs: 20 },
     "w1",
     options(() => ({
       prompt: (_message: string, { signal }: { signal?: AbortSignal } = {}) => waitForAbort(signal),
@@ -56,7 +56,7 @@ test("one deadline covers investigation and synthesis", async () => {
   const result = await runTask(
     ctx,
     new Map(),
-    { task: "slow synthesis", profile: "balanced", modelSetSource: "none", timeoutMs: 20 },
+    { task: "slow synthesis", profile: "balanced", role: "builder", modelSetSource: "none", timeoutMs: 20 },
     "w2",
     options(() => ({
       prompt: (_message: string, { signal }: { signal?: AbortSignal } = {}) => {
@@ -82,7 +82,7 @@ test("task tool subset reaches the worker without changing the global allowlist"
     const result = await runTask(
       ctx,
       new Map(),
-      { task: "read only", profile: "balanced", modelSetSource: "none", tools: ["read"] },
+      { task: "read only", profile: "balanced", role: "builder", modelSetSource: "none", tools: ["read"] },
       "w5",
       options((settings: { tools: string[]; enforceTools?: boolean }) => {
         workerOptions = settings;
@@ -108,7 +108,7 @@ test("tasks without deadlines can finish, and parent aborts are cancellations", 
   const finished = await runTask(
     ctx,
     new Map(),
-    { task: "normal", profile: "balanced", modelSetSource: "none" },
+    { task: "normal", profile: "balanced", role: "builder", modelSetSource: "none" },
     "w3",
     options(() => ({
       prompt: async () => ({ text: ++prompts === 1 ? "findings" : "summary" }),
@@ -125,7 +125,7 @@ test("tasks without deadlines can finish, and parent aborts are cancellations", 
   const cancelled = runTask(
     ctx,
     new Map(),
-    { task: "parent cancellation", profile: "balanced", modelSetSource: "none" },
+    { task: "parent cancellation", profile: "balanced", role: "builder", modelSetSource: "none" },
     "w4",
     options(() => ({
       prompt: (_message: string, { signal }: { signal?: AbortSignal } = {}) => waitForAbort(signal),

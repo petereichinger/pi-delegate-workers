@@ -105,21 +105,40 @@ test("routes tasks through explicit and default profiles", () => {
 
   assert.deepEqual(routed, [
     {
-      task: "lookup",
+      task: "lookup", role: "builder",
       profile: "fast",
       modelSetSource: "none",
       model: "test/small",
       thinkingLevel: "low",
     },
-    { task: "routine", profile: "balanced", modelSetSource: "none" },
+    { task: "routine", role: "builder", profile: "balanced", modelSetSource: "none" },
     {
-      task: "architecture",
+      task: "architecture", role: "builder",
       profile: "deep",
       modelSetSource: "none",
       model: "test/large",
       thinkingLevel: "max",
     },
   ]);
+});
+
+test("routes all roles and restricts read-only roles to inspection tools", () => {
+  const previous = process.env.PI_DELEGATE_TOOLS;
+  process.env.PI_DELEGATE_TOOLS = "read,write,bash,grep";
+  try {
+    for (const role of ["implementer", "builder", "investigator", "reviewer"] as const) {
+      const routed = routeTasks(contextWithModels(), [{ task: "work", role }], config)[0]!;
+      assert.equal(routed.role, role);
+      assert.deepEqual(routed.tools, role === "investigator" || role === "reviewer" ? ["read", "grep"] : undefined);
+      if (role === "investigator" || role === "reviewer") {
+        assert.throws(() => routeTasks(contextWithModels(), [{ task: "work", role, tools: ["bash"] }], config), /subset/);
+      }
+    }
+    assert.throws(() => routeTasks(contextWithModels(), [{ task: "work", role: "unknown" as any }], config), /Unknown subagent role/);
+  } finally {
+    if (previous === undefined) delete process.env.PI_DELEGATE_TOOLS;
+    else process.env.PI_DELEGATE_TOOLS = previous;
+  }
 });
 
 test("per-task tools are restricted to the configured worker allowlist", () => {
@@ -220,7 +239,7 @@ test("selects a model set from the current parent model before the default", (t)
     assert.deepEqual(
       routeTasks(ctx, [{ task: "review", profile: "fast", modelSet }], routedConfig),
       [{
-        task: "review",
+        task: "review", role: "builder",
         profile: "fast",
         modelSet: "claude",
         modelSetSource: "parent-model",
@@ -250,7 +269,7 @@ test("task model set overrides automatic routing and overlays the baseline profi
       routedConfig,
     ),
     [{
-      task: "independent review",
+      task: "independent review", role: "builder",
       profile: "fast",
       modelSet: "diverse",
       modelSetSource: "task",
@@ -274,7 +293,7 @@ test("task model set overrides automatic routing and overlays the baseline profi
       routedConfig,
     ),
     [{
-      task: "review",
+      task: "review", role: "builder",
       profile: "fast",
       modelSet: "claude",
       modelSetSource: "default",
@@ -303,7 +322,7 @@ test("model-set null values clear baseline worker routing", () => {
       routedConfig,
     ),
     [{
-      task: "use startup defaults",
+      task: "use startup defaults", role: "builder",
       profile: "fast",
       modelSet: "startup-defaults",
       modelSetSource: "default",

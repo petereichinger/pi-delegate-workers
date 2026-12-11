@@ -224,7 +224,7 @@ test("queued cancellation never spawns and its deadline starts after launch", { 
   };
   try {
     const cancelled = scheduleTask(ctx, workers, queued, coordinator,
-      { task: "cancel", profile: "fast", modelSetSource: "none" }, "w1", taskOptions(createWorker));
+      { task: "cancel", profile: "fast", role: "builder", modelSetSource: "none" }, "w1", taskOptions(createWorker));
     const state = queued.get("w1") as { abortController: AbortController };
     state.abortController.abort();
     const result = await cancelled;
@@ -232,7 +232,7 @@ test("queued cancellation never spawns and its deadline starts after launch", { 
     assert.equal(spawned, 0);
 
     const second = scheduleTask(ctx, workers, queued, coordinator,
-      { task: "wait", profile: "fast", modelSetSource: "none", timeoutMs: 10 }, "w2", taskOptions(createWorker));
+      { task: "wait", profile: "fast", role: "builder", modelSetSource: "none", timeoutMs: 10 }, "w2", taskOptions(createWorker));
     await new Promise((resolve) => setTimeout(resolve, 30));
     assert.equal(spawned, 0);
     assert.equal(queued.has("w2"), true);
@@ -275,10 +275,10 @@ test("overlapping scheduled tasks share the active limit and pass the endpoint t
   };
   try {
     const first = scheduleTask(ctx, workers, queued, coordinator,
-      { task: "first", profile: "fast", modelSetSource: "none" }, "w1", taskOptions(createWorker));
+      { task: "first", profile: "fast", role: "builder", modelSetSource: "none" }, "w1", taskOptions(createWorker));
     await firstStarted.promise;
     const second = scheduleTask(ctx, workers, queued, coordinator,
-      { task: "second", profile: "fast", modelSetSource: "none" }, "w2", taskOptions(createWorker));
+      { task: "second", profile: "fast", role: "builder", modelSetSource: "none" }, "w2", taskOptions(createWorker));
     await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(spawned, 1);
     assert.equal(queued.has("w2"), true);
@@ -307,10 +307,10 @@ test("coordinator shutdown aborts a running worker and rejects queued requests",
     dispose: () => undefined,
   });
   const first = scheduleTask(ctx, workers, queued, coordinator,
-    { task: "first", profile: "fast", modelSetSource: "none" }, "w1", taskOptions(createWorker));
+    { task: "first", profile: "fast", role: "builder", modelSetSource: "none" }, "w1", taskOptions(createWorker));
   await started.promise;
   const second = scheduleTask(ctx, workers, queued, coordinator,
-    { task: "second", profile: "fast", modelSetSource: "none" }, "w2", taskOptions(createWorker));
+    { task: "second", profile: "fast", role: "builder", modelSetSource: "none" }, "w2", taskOptions(createWorker));
   await coordinator.close();
   assert.equal((await first).cancelled, true);
   assert.equal((await second).ok, false);

@@ -48,7 +48,7 @@ test("real RPC synthesis transport failure reports the error and investigation f
   const result = await runTask(
     ctx,
     new Map(),
-    { task: "investigate", profile: "balanced", modelSetSource: "none" },
+    { task: "investigate", profile: "balanced", role: "builder", modelSetSource: "none" },
     "w1",
     {
       uiDialogQueue: createRpcUiDialogQueue(),
@@ -81,7 +81,7 @@ for (const phase of ["investigation", "synthesis"] as const) {
       const result = await runTask(
         ctx,
         new Map(),
-        { task: "investigate", profile: "balanced", modelSetSource: "none" },
+        { task: "investigate", profile: "balanced", role: "builder", modelSetSource: "none" },
         "w1",
         {
           uiDialogQueue: createRpcUiDialogQueue(),
@@ -151,7 +151,7 @@ test("nested worker widget updates stay under their parent and clear on completi
   } as any;
   const result = await runTask(
     ctx, new Map(),
-    { task: "parent", profile: "balanced", modelSetSource: "none" }, "w1",
+    { task: "parent", profile: "balanced", role: "builder", modelSetSource: "none" }, "w1",
     {
       background: true,
       uiDialogQueue: createRpcUiDialogQueue(),
@@ -183,7 +183,7 @@ test("background agents forward dialogs through the shared queue without changin
   } as any;
   const result = await runTask(
     ctx, new Map(),
-    { task: "requires approval", profile: "balanced", modelSetSource: "none" }, "w1",
+    { task: "requires approval", profile: "balanced", role: "builder", modelSetSource: "none" }, "w1",
     {
       background: true,
       maxDepth: 2,
@@ -422,7 +422,7 @@ test("real RPC worker deadline reports timeout and stops the child", { timeout: 
   const result = await runTask(
     ctx,
     new Map(),
-    { task: "stall", profile: "balanced", modelSetSource: "none", timeoutMs: 250 },
+    { task: "stall", profile: "balanced", role: "builder", modelSetSource: "none", timeoutMs: 250 },
     "w2",
     {
       uiDialogQueue: createRpcUiDialogQueue(),

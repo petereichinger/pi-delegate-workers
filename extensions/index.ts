@@ -52,8 +52,12 @@ import { createWidgetRefresh, type WidgetRefresh } from "./widget-refresh.ts";
 import { WorkerInbox, type WorkerEvent } from "./worker-inbox.ts";
 import { ADVISOR_TIERS_ENV, ADVISOR_TOOL, inheritedAdvisorTiers, registerAdvisor, routeWorkerTiers } from "./advisor.ts";
 
+import { DEFAULT_WORKER_ROLE, roleTools, WORKER_ROLE_POLICY, WORKER_ROLES, type WorkerRole } from "./worker-roles.ts";
+import { captureWorkerHistory } from "./worker-history.ts";
+
 type TaskRequest = {
   task: string;
+  role?: WorkerRole;
   profile?: ProfileName;
   modelSet?: string;
   timeoutMs?: number;
@@ -66,6 +70,7 @@ type RoutedTask = {
   task: string;
   timeoutMs?: number;
   tools?: string[];
+  role: WorkerRole;
   profile: ProfileName;
   modelSet?: string;
   modelSetSource: ModelSetSource;
@@ -77,6 +82,7 @@ type RoutedTask = {
 type WorkerState = {
   id: string;
   task: string;
+  role: WorkerRole;
   profile: ProfileName;
   status: string;
   latestMessage: string;
@@ -94,6 +100,7 @@ const DELEGATE_JOB_HISTORY_LIMIT = 50;
 
 type JobStatus = {
   id: string;
+  role: WorkerRole;
   label: string;
   status: string;
   progress?: string;
@@ -156,13 +163,13 @@ function getDepth(): number {
 }
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-function getWorkerTools(canConsult = false): string[] {
-  const raw = process.env.PI_DELEGATE_TOOLS?.trim();
+function getWorkerTools(canConsult = false, role: WorkerRole = DEFAULT_WORKER_ROLE): string[] {
   const canDelegate = getMaxDepth() === 2 && getDepth() + 1 < 2;
-  const tools = raw?.split(",").map((tool) => tool.trim()).filter(Boolean);
-  return tools?.length
-    ? tools.filter((tool) => (tool !== "delegate_tasks" || canDelegate) && (tool !== REPORT_TOOL || getDepth() === 0) && (tool !== ADVISOR_TOOL || canConsult))
+  const configured = process.env.PI_DELEGATE_TOOLS?.split(",").map((tool) => tool.trim()).filter(Boolean);
+  const allowed = configured?.length
+    ? configured.filter((tool) => (tool !== "delegate_tasks" || canDelegate) && (tool !== REPORT_TOOL || getDepth() === 0) && (tool !== ADVISOR_TOOL || canConsult))
     : [...DEFAULT_TOOLS, ...(getDepth() === 0 ? [REPORT_TOOL] : []), ...(canDelegate ? ["delegate_tasks"] : []), ...(canConsult ? [ADVISOR_TOOL] : [])];
+  return roleTools(role, allowed, !!configured?.length);
 }
 
 function positiveLimit(name: string, fallback: number): number {
@@ -233,6 +240,8 @@ export function routeTasks(
 ): RoutedTask[] {
   return tasks.map((request) => {
     checkTimeout(request.timeoutMs);
+    const role = request.role ?? DEFAULT_WORKER_ROLE;
+    if (!Object.hasOwn(WORKER_ROLE_POLICY, role)) throw new Error(`Unknown subagent role: ${role}`);
     const profile = request.profile ?? config.defaultProfile;
     const automatic = selectAutomaticModelSet(ctx.model, config);
     const override = request.modelSet?.trim() || undefined;
@@ -249,8 +258,10 @@ export function routeTasks(
 
     const route = modelSet === undefined ? undefined : routeWorkerTiers(config, modelSet, profile);
     const higherTiers = route?.higherTiers ?? [];
-    const allowed = getWorkerTools(higherTiers.length > 0);
-    let tools: string[] | undefined;
+    const readOnly = WORKER_ROLE_POLICY[role].workspace === "read";
+    const allowed = getWorkerTools(higherTiers.length > 0, role);
+    if (!allowed.length) throw new Error(`No tools in PI_DELEGATE_TOOLS are available to the ${role} role`);
+    let tools: string[] | undefined = readOnly ? allowed : undefined;
     if (request.tools !== undefined) {
       if (!Array.isArray(request.tools) || request.tools.length === 0) {
         throw new Error("delegate-workers task tools must be a non-empty array");
@@ -269,6 +280,7 @@ export function routeTasks(
       : { model: route.tier.model, thinkingLevel: route.tier.thinkingLevel ?? null };
     const routed: RoutedTask = {
       task: request.task,
+      role,
       ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       ...(tools === undefined ? {} : { tools }),
       profile,
@@ -302,9 +314,9 @@ export function routeTasks(
   });
 }
 
-function buildWorkerPrompt(task: string, sharedContext?: string): string {
+function buildWorkerPrompt(task: RoutedTask, sharedContext?: string): string {
   return [
-    "You are a subagent working on a focused task in a codebase.",
+    `You are a subagent working on a focused task in a codebase. Your role is ${task.role}.`,
     "",
     "Rules:",
     "- stay tightly scoped to the assigned task",
@@ -315,7 +327,7 @@ function buildWorkerPrompt(task: string, sharedContext?: string): string {
     ...(sharedContext ? ["", "Shared context:", sharedContext] : []),
     "",
     "Assigned task:",
-    task,
+    task.task,
   ].join("\n");
 }
 
@@ -373,6 +385,7 @@ function formatResults(results: JobResult[]): { text: string; outputRanges: Resu
       `## ${result.id} — ${result.task}`,
       "",
       `status: ${resultStatus(result)}`,
+      `role: ${result.role}`,
       `profile: ${result.profile}`,
       `model_set: ${result.modelSet ?? "baseline"}`,
       `model_set_source: ${result.modelSetSource}`,
@@ -446,7 +459,7 @@ function compactStatusText(text: string): string {
 }
 
 export function activeJobStatus(state: WorkerState): JobStatus {
-  const base = { id: state.id, label: compactStatusText(state.task) };
+  const base = { id: state.id, role: state.role, label: compactStatusText(state.task) };
   if (state.cancelRequested) return { ...base, status: "cancelling" };
   if (state.pause?.status) return { ...base, status: state.pause.status };
   if (state.waitingForReply) return { ...base, status: "waiting for reply" };
@@ -488,7 +501,7 @@ export function formatWorkerDisplayLines(
 }
 
 export function formatWorkerWidgetLines(
-  states: Array<Pick<WorkerState, "id" | "task" | "profile" | "status" | "latestMessage" | "nestedLines" | "pause" | "waitingForReply">>,
+  states: Array<Pick<WorkerState, "id" | "task" | "role" | "profile" | "status" | "latestMessage" | "nestedLines" | "pause" | "waitingForReply">>,
   fg: (color: (typeof WORKER_STATE_STYLES)[WorkerUiState]["fg"], text: string) => string,
 ): string[] {
   return states
@@ -501,7 +514,7 @@ export function formatWorkerWidgetLines(
       const pauseStatus = worker.status === "cancelled" ? undefined : worker.pause?.status;
       const uiState = getWorkerUiState(pauseStatus ?? worker.status);
       const style = WORKER_STATE_STYLES[uiState];
-      const label = fg(style.fg, `${style.icon} ${worker.id} [${worker.profile}]`);
+      const label = `${fg(style.fg, style.icon)} ${worker.id} ${WORKER_ROLE_POLICY[worker.role].icon} ${worker.role} [${worker.profile}]`;
       const activity = pauseStatus === "pausing" ? "Pausing: waiting for the current turn to stop"
         : pauseStatus === "paused" ? "Paused"
         : pauseStatus === "resuming" ? "Resuming: waiting for an active slot"
@@ -531,6 +544,7 @@ export async function runTask(
   options: {
     signal?: AbortSignal;
     sharedContext?: string;
+    history?: ReturnType<typeof captureWorkerHistory>;
     background?: boolean;
     uiDialogQueue: RpcUiDialogQueue;
     reportInputStatus: (active: boolean, label?: string) => void;
@@ -553,12 +567,14 @@ export async function runTask(
     abortController.signal,
     deadlineController.signal,
   ]);
-  const tools = task.tools ?? getWorkerTools(!!task.advisorTiers?.length);
+  const tools = task.tools ?? getWorkerTools(!!task.advisorTiers?.length, task.role);
   const advisorTiers = tools.includes(ADVISOR_TOOL) ? task.advisorTiers : undefined;
   const worker = (options.createWorker ?? createRpcWorker)({
     cwd: ctx.cwd,
     tools,
     enforceTools: options.background || task.tools !== undefined,
+    readOnly: WORKER_ROLE_POLICY[task.role].workspace === "read",
+    history: WORKER_ROLE_POLICY[task.role].history === "fork" ? options.history : undefined,
     advisorTiers,
     model: task.model,
     thinkingLevel: task.thinkingLevel,
@@ -594,6 +610,7 @@ export async function runTask(
     id,
     task: task.task,
     profile: task.profile,
+    role: task.role,
     status: "starting",
     latestMessage: "",
     abortController,
@@ -653,6 +670,7 @@ export async function runTask(
   const resultBase = {
     id,
     task: task.task,
+    role: task.role,
     timeoutMs: task.timeoutMs,
     tools: task.tools,
     profile: task.profile,
@@ -690,7 +708,7 @@ export async function runTask(
   };
   try {
     investigation = await runPhase(
-      buildWorkerPrompt(task.task, options.sharedContext),
+      buildWorkerPrompt(task, options.sharedContext),
       "investigation",
       trackPhase("running", compactActivity(`Investigating: ${task.task}`), "Thinking about the next step"),
     );
@@ -781,6 +799,7 @@ export async function scheduleTask(
   options: {
     signal?: AbortSignal;
     sharedContext?: string;
+    history?: ReturnType<typeof captureWorkerHistory>;
     background?: boolean;
     uiDialogQueue: RpcUiDialogQueue;
     reportInputStatus: (active: boolean, label?: string) => void;
@@ -799,6 +818,7 @@ export async function scheduleTask(
     id,
     task: task.task,
     profile: task.profile,
+    role: task.role,
     status: "queued",
     latestMessage: "Waiting for an active slot",
     abortController,
@@ -1280,6 +1300,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         const result = key ? recent.get(key)?.result : undefined;
         jobs = active ? [describeJob(active)] : result ? [{
           id: result.id,
+          role: result.role,
           label: compactStatusText(result.task),
           status: resultStatus(result),
         }] : [];
@@ -1426,6 +1447,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
 
   const taskSchema = Type.Object({
     task: Type.String({ description: "Focused task for one subagent" }),
+    role: Type.Optional(Type.Enum(WORKER_ROLES, {
+      type: "string",
+      description: "implementer: fork + write; builder (default): fresh + write; investigator: fork + read-only; reviewer: fresh + read-only",
+    })),
     profile: Type.Optional(
       Type.Enum(PROFILE_NAMES, {
         type: "string",
@@ -1450,7 +1475,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       Type.Array(Type.String({ minLength: 1 }), {
         minItems: 1,
         uniqueItems: true,
-        description: `Optional per-task tool subset of PI_DELEGATE_TOOLS (current default: ${getWorkerTools().join(",")}). For read-only tasks, include read, codemode, and tool_search when allowed; add bash only when command access is needed.`,
+        description: "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only use built-in file inspection tools.",
       }),
     ),
   });
@@ -1477,8 +1502,9 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       "For delegate_tasks, leave modelSet out of each task unless the user requests a configured routing override or an independent model family. The tool selects the model set from the active parent model automatically.",
       "Depth-one subagents can delegate to one more level by default. Set PI_DELEGATE_MAX_DEPTH=1 to disable nesting; PI_DELEGATE_TOOLS can restrict subagent tools.",
       "Subagents with higher advisor tiers get consult_advisor unless an explicit tool allowlist omits it.",
-      "Use a task's tools field to restrict subagent tools. For read-only tasks, include read, codemode, and tool_search when allowed by the subagent allowlist; do not exclude codemode or tool_search just because the task is read-only. Add bash only when command access is needed. Explicit PI_DELEGATE_TOOLS restrictions remain authoritative.",
-      "Read-only tasks must not make changes through scripts, shell commands, or discovered tools. Tool selection is not a read-only sandbox; bash permits writes. The default for depth-one subagents is read,write,edit,bash,codemode,tool_search,delegate_tasks; depth-two subagents cannot delegate.",
+      "Choose the role by history and workspace access: implementer continues prior work and can edit; builder starts fresh and can edit; investigator continues an inquiry read-only; reviewer starts fresh and read-only.",
+      "Use sharedContext to send selected facts or criteria. Fresh roles receive no parent history. Fork roles receive a parent history snapshot.",
+      "Use a task's tools field to narrow its role allowlist. Investigators and reviewers cannot run shell commands, discover extension tools, modify files, or delegate.",
     ],
     parameters: Type.Object({
       tasks: Type.Array(taskSchema, { minItems: 1 }),
@@ -1498,6 +1524,9 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       submissionSignal.throwIfAborted();
       const requests = params.tasks;
       if (!requests?.length) throw new Error("Supply at least one task.");
+      const history = requests.some((request) => WORKER_ROLE_POLICY[request.role ?? DEFAULT_WORKER_ROLE]?.history === "fork")
+        ? captureWorkerHistory(ctx.sessionManager, toolCallId)
+        : undefined;
       const background = !inheritedEndpoint;
       if (background) parentContext = ctx;
       const tasks = routeTasks(ctx, requests, (await delegateConfigLoader.load(ctx)).config);
@@ -1522,6 +1551,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
             signal: background ? sessionSignal : submissionSignal,
             background,
             sharedContext: params.sharedContext,
+            history: WORKER_ROLE_POLICY[task.role].history === "fork" ? history : undefined,
             uiDialogQueue,
             reportInputStatus,
             widgetRefresh,
@@ -1603,6 +1633,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           routes: results.map((result) => ({
             id: result.id,
             ...{
+                  role: result.role,
                   profile: result.profile,
                   modelSet: result.modelSet,
                   modelSetSource: result.modelSetSource,

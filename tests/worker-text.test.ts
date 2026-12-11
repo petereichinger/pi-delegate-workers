@@ -35,7 +35,7 @@ test("investigation and synthesis use distinct capture limits and report clipped
   const result = await runTask(
     ctx,
     workers,
-    { task: "report", profile: "balanced", modelSetSource: "none" },
+    { task: "report", profile: "balanced", role: "builder", modelSetSource: "none" },
     "w1",
     {
       uiDialogQueue: createRpcUiDialogQueue(),
@@ -64,7 +64,7 @@ test("investigation and synthesis use distinct capture limits and report clipped
   );
 
   assert.deepEqual(requestedLimits, [MAX_INVESTIGATION_TEXT_CHARS, MAX_SYNTHESIS_TEXT_CHARS]);
-  const base = { id: "w1", label: "report" };
+  const base = { id: "w1", role: "builder", label: "report" };
   assert.deepEqual(snapshots, [
     { ...base, status: "running", tool: "bash" },
     { ...base, status: "running", tool: "read" },
@@ -73,6 +73,7 @@ test("investigation and synthesis use distinct capture limits and report clipped
     { ...base, status: "synthesizing", tool: "read" },
     { ...base, status: "synthesizing", progress: "Synthesizing findings" },
   ]);
+  assert.equal(result.role, "builder");
   assert.equal(result.rawOutput, "investigation");
   assert.equal(result.output, "summary\n\n[synthesis text truncated before returning to parent agent]");
 });
@@ -86,7 +87,7 @@ test("marks an investigation capture limit when synthesis fails", async () => {
   const result = await runTask(
     ctx,
     new Map(),
-    { task: "report", profile: "balanced", modelSetSource: "none" },
+    { task: "report", profile: "balanced", role: "builder", modelSetSource: "none" },
     "w2",
     {
       uiDialogQueue: createRpcUiDialogQueue(),

@@ -69,7 +69,7 @@ test("runTask refreshes on state changes but not on every text delta", async () 
   const result = await runTask(
     ctx,
     workers,
-    { task: "stream", profile: "balanced", modelSetSource: "none" },
+    { task: "stream", profile: "balanced", role: "builder", modelSetSource: "none" },
     "w1",
     {
       uiDialogQueue: createRpcUiDialogQueue(),

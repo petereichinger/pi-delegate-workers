@@ -103,6 +103,28 @@ test("nested delegation explicitly loads the extension and prevents extra tools 
   });
 });
 
+test("session selection cannot override the assigned worker history", () => {
+  withEnvironment({
+    PI_DELEGATE_EXTRA_ARGS: "--no-session --mode text -c --resume --session parent --session-dir elsewhere --session-id other --fork unrelated --offline",
+  }, () => {
+    assert.deepEqual(buildWorkerArgs(["read"]), ["--mode", "rpc", "--no-session", "--tools", "read", "--offline"]);
+    assert.deepEqual(buildWorkerArgs(["read"], { history: { path: "/private/worker.jsonl", directory: "/private" } }), [
+      "--mode", "rpc", "--session", "/private/worker.jsonl", "--session-dir", "/private", "--tools", "read", "--offline",
+    ]);
+  });
+});
+
+test("read-only workers cannot load extensions or accept extra tool arguments", () => {
+  withEnvironment({ PI_DELEGATE_EXTRA_ARGS: "--offline -e bad.ts --tools read,bash --model untrusted/model" }, () => {
+    assert.deepEqual(buildWorkerArgs(["read", "grep"], { readOnly: true, nestedDelegation: true, consultation: true, model: "approved/model" }), [
+      "--mode", "rpc", "--no-session", "--tools", "read,grep", "--no-extensions", "--no-mcp", "--offline", "--model", "approved/model",
+    ]);
+    for (const tools of [[], ["bash"], ["read", "codemode"], ["read,write"]]) {
+      assert.throws(() => buildWorkerArgs(tools, { readOnly: true }), /built-in file inspection tools/);
+    }
+  });
+});
+
 test("null explicitly clears extra model and thinking arguments", () => {
   withEnvironment(
     {

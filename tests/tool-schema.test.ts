@@ -56,7 +56,7 @@ for (const workerDepth of [1, 2]) {
       const tool = registeredTool();
       assert.equal(
         tool.parameters.properties.tasks.items.properties.tools.description,
-        `Optional per-task tool subset of PI_DELEGATE_TOOLS (current default: ${expected.join(",")}). For read-only tasks, include read, codemode, and tool_search when allowed; add bash only when command access is needed.`,
+        "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only use built-in file inspection tools.",
       );
       const context = { model: undefined } as any;
       for (const tools of [expected, ["read", "codemode", "tool_search"], ...expected.map((name) => [name])]) {
@@ -78,7 +78,7 @@ for (const workerDepth of [1, 2]) {
       const tool = registeredTool();
       assert.equal(
         tool.parameters.properties.tasks.items.properties.tools.description,
-        "Optional per-task tool subset of PI_DELEGATE_TOOLS (current default: read,bash). For read-only tasks, include read, codemode, and tool_search when allowed; add bash only when command access is needed.",
+        "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only use built-in file inspection tools.",
       );
       const context = { model: undefined } as any;
       assert.deepEqual(
@@ -95,13 +95,14 @@ for (const workerDepth of [1, 2]) {
   });
 }
 
-test("read-only guidance keeps codemode and tool_search without claiming tool subsets are a sandbox", () => {
+test("guidance distinguishes role history and read-only access", () => {
   withWorkerEnvironment(0, undefined, () => {
     const guidelines = registeredTool().promptGuidelines.join("\n");
-    assert.match(guidelines, /For read-only tasks, include read, codemode, and tool_search when allowed by the subagent allowlist/);
-    assert.match(guidelines, /Explicit PI_DELEGATE_TOOLS restrictions remain authoritative/);
-    assert.match(guidelines, /must not make changes through scripts, shell commands, or discovered tools/);
-    assert.match(guidelines, /Tool selection is not a read-only sandbox; bash permits writes/);
+    assert.match(guidelines, /implementer continues prior work and can edit/);
+    assert.match(guidelines, /builder starts fresh and can edit/);
+    assert.match(guidelines, /investigator continues an inquiry read-only/);
+    assert.match(guidelines, /reviewer starts fresh and read-only/);
+    assert.match(guidelines, /Investigators and reviewers cannot run shell commands, discover extension tools, modify files, or delegate/);
   });
 });
 
@@ -173,5 +174,9 @@ test("delegate_tasks validates optional string enums", () => {
     assert.ok(Array.isArray(tasks.items.properties.profile.enum));
     assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "fast" }] }), true);
     assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "unknown" }] }), false);
+    for (const role of ["implementer", "builder", "investigator", "reviewer"]) {
+      assert.equal(Check(parameters, { tasks: [{ task: "inspect", role }] }), true);
+    }
+    assert.equal(Check(parameters, { tasks: [{ task: "inspect", role: "unknown" }] }), false);
   });
 });
