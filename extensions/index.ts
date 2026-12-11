@@ -52,12 +52,12 @@ import { createWidgetRefresh, type WidgetRefresh } from "./widget-refresh.ts";
 import { WorkerInbox, type WorkerEvent } from "./worker-inbox.ts";
 import { ADVISOR_TIERS_ENV, ADVISOR_TOOL, inheritedAdvisorTiers, registerAdvisor, routeWorkerTiers } from "./advisor.ts";
 
-import { DEFAULT_WORKER_ROLE, roleTools, WORKER_ROLE_POLICY, WORKER_ROLES, type WorkerRole } from "./worker-roles.ts";
+import { roleTools, WORKER_ROLE_POLICY, WORKER_ROLES, type WorkerRole } from "./worker-roles.ts";
 import { captureWorkerHistory } from "./worker-history.ts";
 
 type TaskRequest = {
   task: string;
-  role?: WorkerRole;
+  role: WorkerRole;
   profile?: ProfileName;
   modelSet?: string;
   timeoutMs?: number;
@@ -163,7 +163,7 @@ function getDepth(): number {
 }
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
-function getWorkerTools(canConsult = false, role: WorkerRole = DEFAULT_WORKER_ROLE): string[] {
+function getWorkerTools(canConsult: boolean, role: WorkerRole): string[] {
   const canDelegate = getMaxDepth() === 2 && getDepth() + 1 < 2;
   const configured = process.env.PI_DELEGATE_TOOLS?.split(",").map((tool) => tool.trim()).filter(Boolean);
   const allowed = configured?.length
@@ -240,8 +240,10 @@ export function routeTasks(
 ): RoutedTask[] {
   return tasks.map((request) => {
     checkTimeout(request.timeoutMs);
-    const role = request.role ?? DEFAULT_WORKER_ROLE;
-    if (!Object.hasOwn(WORKER_ROLE_POLICY, role)) throw new Error(`Unknown subagent role: ${role}`);
+    const { role } = request;
+    if (!Object.hasOwn(WORKER_ROLE_POLICY, role)) {
+      throw new Error(`Each subagent task requires an explicit role: ${WORKER_ROLES.join(", ")}`);
+    }
     const profile = request.profile ?? config.defaultProfile;
     const automatic = selectAutomaticModelSet(ctx.model, config);
     const override = request.modelSet?.trim() || undefined;
@@ -1447,10 +1449,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
 
   const taskSchema = Type.Object({
     task: Type.String({ description: "Focused task for one subagent" }),
-    role: Type.Optional(Type.Enum(WORKER_ROLES, {
+    role: Type.Enum(WORKER_ROLES, {
       type: "string",
-      description: "implementer: fork + write; builder (default): fresh + write; investigator: fork + read-only; reviewer: fresh + read-only",
-    })),
+      description: "implementer: fork + write; builder: fresh + write; investigator: fork + read-only; reviewer: fresh + read-only",
+    }),
     profile: Type.Optional(
       Type.Enum(PROFILE_NAMES, {
         type: "string",
@@ -1502,7 +1504,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       "For delegate_tasks, leave modelSet out of each task unless the user requests a configured routing override or an independent model family. The tool selects the model set from the active parent model automatically.",
       "Depth-one subagents can delegate to one more level by default. Set PI_DELEGATE_MAX_DEPTH=1 to disable nesting; PI_DELEGATE_TOOLS can restrict subagent tools.",
       "Subagents with higher advisor tiers get consult_advisor unless an explicit tool allowlist omits it.",
-      "Choose the role by history and workspace access: implementer continues prior work and can edit; builder starts fresh and can edit; investigator continues an inquiry read-only; reviewer starts fresh and read-only.",
+      "Choose an explicit role for each task by history and workspace access: implementer continues prior work and can edit; builder starts fresh and can edit; investigator continues an inquiry read-only; reviewer starts fresh and read-only.",
       "Use sharedContext to send selected facts or criteria. Fresh roles receive no parent history. Fork roles receive a parent history snapshot.",
       "Use a task's tools field to narrow its role allowlist. Investigators and reviewers cannot run shell commands, discover extension tools, modify files, or delegate.",
     ],
@@ -1524,7 +1526,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       submissionSignal.throwIfAborted();
       const requests = params.tasks;
       if (!requests?.length) throw new Error("Supply at least one task.");
-      const history = requests.some((request) => WORKER_ROLE_POLICY[request.role ?? DEFAULT_WORKER_ROLE]?.history === "fork")
+      const history = requests.some((request) => WORKER_ROLE_POLICY[request.role]?.history === "fork")
         ? captureWorkerHistory(ctx.sessionManager, toolCallId)
         : undefined;
       const background = !inheritedEndpoint;

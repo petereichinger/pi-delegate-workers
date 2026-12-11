@@ -60,13 +60,13 @@ for (const workerDepth of [1, 2]) {
       );
       const context = { model: undefined } as any;
       for (const tools of [expected, ["read", "codemode", "tool_search"], ...expected.map((name) => [name])]) {
-        const tasks = [{ task: "inspect", tools }];
+        const tasks = [{ task: "inspect", role: "builder" as const, tools }];
         assert.equal(Check(tool.parameters, { tasks }), true);
         assert.deepEqual(routeTasks(context, tasks, config)[0]?.tools, tools);
       }
       if (workerDepth === 2) {
         assert.throws(
-          () => routeTasks(context, [{ task: "nested", tools: ["delegate_tasks"] }], config),
+          () => routeTasks(context, [{ task: "nested", role: "builder", tools: ["delegate_tasks"] }], config),
           /task tools must be a subset of the subagent allowlist/,
         );
       }
@@ -82,12 +82,12 @@ for (const workerDepth of [1, 2]) {
       );
       const context = { model: undefined } as any;
       assert.deepEqual(
-        routeTasks(context, [{ task: "inspect", tools: ["read", "bash"] }], config)[0]?.tools,
+        routeTasks(context, [{ task: "inspect", role: "builder", tools: ["read", "bash"] }], config)[0]?.tools,
         ["read", "bash"],
       );
       for (const name of ["write", "edit", "codemode", "tool_search", "delegate_tasks", "delegate_report"]) {
         assert.throws(
-          () => routeTasks(context, [{ task: "excluded", tools: ["read", name] }], config),
+          () => routeTasks(context, [{ task: "excluded", role: "builder", tools: ["read", name] }], config),
           /task tools must be a subset of the subagent allowlist/,
         );
       }
@@ -144,8 +144,9 @@ test("delegate_tasks accepts structured tasks without a legacy string adapter", 
   withWorkerEnvironment(0, undefined, () => {
     const tool = registeredTool();
     assert.equal(tool.prepareArguments, undefined);
-    assert.equal(Check(tool.parameters, { tasks: [{ task: "inspect" }] }), true);
-    assert.equal(Check(tool.parameters, { tasks: Array.from({ length: 12 }, () => ({ task: "inspect" })) }), true);
+    assert.equal(Check(tool.parameters, { tasks: [{ task: "inspect", role: "builder" }] }), true);
+    assert.equal(Check(tool.parameters, { tasks: Array.from({ length: 12 }, () => ({ task: "inspect", role: "builder" })) }), true);
+    assert.equal(Check(tool.parameters, { tasks: [{ task: "inspect" }] }), false);
     assert.equal(Check(tool.parameters, { tasks: [] }), false);
     assert.equal(Check(tool.parameters, { tasks: ["inspect"] }), false);
   });
@@ -164,7 +165,7 @@ test("delegate_wait validates its optional completion condition", () => {
   });
 });
 
-test("delegate_tasks validates optional string enums", () => {
+test("delegate_tasks validates profile and role enums", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { parameters } = registeredTool();
     const { tasks } = parameters.properties;
@@ -172,8 +173,8 @@ test("delegate_tasks validates optional string enums", () => {
     assert.equal(parameters.properties.mode, undefined);
     assert.equal(tasks.items.properties.profile.type, "string");
     assert.ok(Array.isArray(tasks.items.properties.profile.enum));
-    assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "fast" }] }), true);
-    assert.equal(Check(parameters, { tasks: [{ task: "inspect", profile: "unknown" }] }), false);
+    assert.equal(Check(parameters, { tasks: [{ task: "inspect", role: "builder", profile: "fast" }] }), true);
+    assert.equal(Check(parameters, { tasks: [{ task: "inspect", role: "builder", profile: "unknown" }] }), false);
     for (const role of ["implementer", "builder", "investigator", "reviewer"]) {
       assert.equal(Check(parameters, { tasks: [{ task: "inspect", role }] }), true);
     }

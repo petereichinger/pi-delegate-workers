@@ -96,9 +96,9 @@ test("routes tasks through explicit and default profiles", () => {
   const routed = routeTasks(
     contextWithModels(),
     [
-      { task: "lookup", profile: "fast" },
-      { task: "routine" },
-      { task: "architecture", profile: "deep" },
+      { task: "lookup", role: "builder", profile: "fast" },
+      { task: "routine", role: "builder" },
+      { task: "architecture", role: "builder", profile: "deep" },
     ],
     config,
   );
@@ -122,6 +122,13 @@ test("routes tasks through explicit and default profiles", () => {
   ]);
 });
 
+test("rejects tasks without a role at runtime", () => {
+  assert.throws(
+    () => routeTasks(contextWithModels(), [{ task: "missing role" } as any], config),
+    /role/i,
+  );
+});
+
 test("routes all roles and restricts read-only roles to inspection tools", () => {
   const previous = process.env.PI_DELEGATE_TOOLS;
   process.env.PI_DELEGATE_TOOLS = "read,write,bash,grep";
@@ -134,7 +141,7 @@ test("routes all roles and restricts read-only roles to inspection tools", () =>
         assert.throws(() => routeTasks(contextWithModels(), [{ task: "work", role, tools: ["bash"] }], config), /subset/);
       }
     }
-    assert.throws(() => routeTasks(contextWithModels(), [{ task: "work", role: "unknown" as any }], config), /Unknown subagent role/);
+    assert.throws(() => routeTasks(contextWithModels(), [{ task: "work", role: "unknown" as any }], config), /requires an explicit role/);
   } finally {
     if (previous === undefined) delete process.env.PI_DELEGATE_TOOLS;
     else process.env.PI_DELEGATE_TOOLS = previous;
@@ -146,15 +153,15 @@ test("per-task tools are restricted to the configured worker allowlist", () => {
   process.env.PI_DELEGATE_TOOLS = "read,write,edit,bash,grep";
   try {
     const routed = routeTasks(contextWithModels(), [
-      { task: "normal" },
-      { task: "read-only search", tools: [" read ", "grep"] },
+      { task: "normal", role: "builder" },
+      { task: "read-only search", role: "builder", tools: [" read ", "grep"] },
     ], config);
     assert.equal(routed[0]?.tools, undefined);
     assert.deepEqual(routed[1]?.tools, ["read", "grep"]);
 
     for (const tools of [[], ["write", "unknown"], ["read", " read "], [" "]]) {
       assert.throws(
-        () => routeTasks(contextWithModels(), [{ task: "invalid", tools }], config),
+        () => routeTasks(contextWithModels(), [{ task: "invalid", role: "builder", tools }], config),
         /task tools/,
       );
     }
@@ -166,12 +173,12 @@ test("per-task tools are restricted to the configured worker allowlist", () => {
 
 test("routes optional task deadlines and rejects invalid durations", () => {
   assert.equal(
-    routeTasks(contextWithModels(), [{ task: "long test", timeoutMs: 1800000 }], config)[0]?.timeoutMs,
+    routeTasks(contextWithModels(), [{ task: "long test", role: "builder", timeoutMs: 1800000 }], config)[0]?.timeoutMs,
     1800000,
   );
   for (const timeoutMs of [0, -1, 1.5, Number.NaN, 2_147_483_648]) {
     assert.throws(
-      () => routeTasks(contextWithModels(), [{ task: "invalid", timeoutMs }], config),
+      () => routeTasks(contextWithModels(), [{ task: "invalid", role: "builder", timeoutMs }], config),
       /timeoutMs must be an integer/,
     );
   }
@@ -190,7 +197,7 @@ test("rejects model-specific unsupported thinking levels before spawn", () => {
     () =>
       routeTasks(
         contextWithModels(),
-        [{ task: "lookup", profile: "fast" }],
+        [{ task: "lookup", role: "builder", profile: "fast" }],
         invalid,
       ),
     /does not support thinking level max/,
@@ -237,7 +244,7 @@ test("selects a model set from the current parent model before the default", (t)
   ctx.model = { provider: "anthropic", id: "claude-sonnet" };
   for (const modelSet of [undefined, "", "  "]) {
     assert.deepEqual(
-      routeTasks(ctx, [{ task: "review", profile: "fast", modelSet }], routedConfig),
+      routeTasks(ctx, [{ task: "review", role: "builder", profile: "fast", modelSet }], routedConfig),
       [{
         task: "review", role: "builder",
         profile: "fast",
@@ -265,7 +272,7 @@ test("task model set overrides automatic routing and overlays the baseline profi
   assert.deepEqual(
     routeTasks(
       contextWithModels(),
-      [{ task: "independent review", profile: "fast", modelSet: " diverse " }],
+      [{ task: "independent review", role: "builder", profile: "fast", modelSet: " diverse " }],
       routedConfig,
     ),
     [{
@@ -281,7 +288,7 @@ test("task model set overrides automatic routing and overlays the baseline profi
   assert.throws(
     () => routeTasks(
       contextWithModels(),
-      [{ task: "review", modelSet: "missing" }],
+      [{ task: "review", role: "builder", modelSet: "missing" }],
       routedConfig,
     ),
     /model set not found: missing; available: claude, diverse/,
@@ -289,7 +296,7 @@ test("task model set overrides automatic routing and overlays the baseline profi
   assert.deepEqual(
     routeTasks(
       contextWithModels(),
-      [{ task: "review", profile: "fast", modelSet: " " }],
+      [{ task: "review", role: "builder", profile: "fast", modelSet: " " }],
       routedConfig,
     ),
     [{
@@ -318,7 +325,7 @@ test("model-set null values clear baseline worker routing", () => {
   assert.deepEqual(
     routeTasks(
       contextWithModels(),
-      [{ task: "use startup defaults", profile: "fast" }],
+      [{ task: "use startup defaults", role: "builder", profile: "fast" }],
       routedConfig,
     ),
     [{

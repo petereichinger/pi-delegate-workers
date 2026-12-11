@@ -114,9 +114,14 @@ async function until(condition: () => boolean) {
   while (!condition()) await delay(20, undefined, { signal });
 }
 
+test("submission rejects a task without a role", async (t) => {
+  const r = runtime(t);
+  await assert.rejects(r.execute({ tasks: [{ task: "missing role" }] }), /requires an explicit role/i);
+});
+
 test("one submission can queue more than five tasks", async (t) => {
   const r = runtime(t);
-  const { details } = await r.execute({ tasks: Array.from({ length: 7 }, (_, index) => ({ task: `task ${index + 1}` })) });
+  const { details } = await r.execute({ tasks: Array.from({ length: 7 }, (_, index) => ({ task: `task ${index + 1}`, role: "builder" })) });
   assert.deepEqual(details.ids, ["w1", "w2", "w3", "w4", "w5", "w6", "w7"]);
   assert.deepEqual((await r.wait(details.ids)).details.ids, details.ids);
 });
@@ -124,14 +129,14 @@ test("one submission can queue more than five tasks", async (t) => {
 test("a required question interrupts a wait and a reply resumes the same worker", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   writeFileSync(join(r.cwd, "ask-parent"), "");
-  await r.execute({ tasks: [{ task: "ask before finishing" }] });
+  await r.execute({ tasks: [{ task: "ask before finishing", role: "builder" as const }] });
   const question = await r.wait(["w1"]);
   assert.match(question.content[0].text, /Subagent w1 question .* \(waiting for reply\):\nWhich fixture/);
   const { id } = question.details.events[0];
   assert.equal((await r.status("w1")).details.jobs[0]?.status, "waiting for reply");
   assert.equal(r.messages.length, 0);
   writeFileSync(join(r.cwd, "release-workers"), "");
-  await r.execute({ tasks: [{ task: "parallel check" }] });
+  await r.execute({ tasks: [{ task: "parallel check", role: "builder" }] });
   assert.match((await r.wait(["w2"])).content[0].text, /status: ok/);
   assert.equal((await r.reply(id, "the existing fixture")).details.status, "answered");
   await assert.rejects(r.reply(id, "duplicate"), /no longer open/);
@@ -147,7 +152,7 @@ test("questions push to an active parent and wake an idle parent", { skip: proce
       const r = runtime(t, {}, true);
       r.setIdle(idle);
       writeFileSync(join(r.cwd, "ask-parent"), "");
-      await r.execute({ tasks: [{ task: "ask before finishing" }] });
+      await r.execute({ tasks: [{ task: "ask before finishing", role: "builder" }] });
       await until(() => r.messages.length === 1);
       assert.equal(r.messages[0]?.options.triggerTurn, true);
       assert.equal(r.messages[0]?.options.deliverAs, "steer");
@@ -162,7 +167,7 @@ test("questions push to an active parent and wake an idle parent", { skip: proce
 test("background usage is recorded at completion and not again on wait", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   writeFileSync(join(r.cwd, "release-workers"), "");
-  await r.execute({ tasks: [{ task: "usage task" }] });
+  await r.execute({ tasks: [{ task: "usage task", role: "builder" }] });
   await until(() => r.messages.length === 1);
   assert.equal(r.usageRecords.length, 1);
   assert.equal(r.usageRecords[0]?.note, "w1");
@@ -179,7 +184,7 @@ test("aborting the parent run records usage from a finished worker pass", { skip
   writeFileSync(join(r.cwd, "release-workers"), "");
   writeFileSync(join(r.cwd, "hold-synthesis"), "");
   const log = join(r.cwd, "rpc-events.jsonl");
-  await r.execute({ tasks: [{ task: "cancel during synthesis" }] });
+  await r.execute({ tasks: [{ task: "cancel during synthesis", role: "builder" }] });
   await until(() => existsSync(log) && readFileSync(log, "utf8").match(/"type":"prompt"/g)?.length === 2);
   await r.settle(true);
   await until(() => r.messages.length === 1);
@@ -190,7 +195,7 @@ test("aborting the parent run records usage from a finished worker pass", { skip
 
 test("aborting the parent run cancels background jobs, including paused and queued jobs", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ tasks: [{ task: "active task" }, { task: "queued task" }] });
+  await r.execute({ tasks: [{ task: "active task", role: "builder" }, { task: "queued task", role: "builder" }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")));
   await r.settle(false);
   assert.equal((await r.status("w2")).details.jobs[0]?.status, "queued");
@@ -214,7 +219,7 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
     const signal = AbortSignal.timeout(6000);
     while (await status(id) !== expected) await delay(20, undefined, { signal });
   };
-  await r.execute({ tasks: [{ task: "first task" }] });
+  await r.execute({ tasks: [{ task: "first task", role: "builder" }] });
   await until(() => records().some((record) => record.type === "prompt"));
   const firstPid = records().find((record) => record.type === "prompt")!.pid;
   const pendingWait = assert.rejects(r.wait(["w1"]), /paus/i);
@@ -225,7 +230,7 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
   assert.equal((await r.control("pause", "w1")).details.status, "paused");
   assert.equal(records().filter((record) => record.pid === firstPid && record.type === "abort").length, 1);
   await assert.rejects(r.wait(["w1"]), /paus/i);
-  await r.execute({ tasks: [{ task: "second task" }] });
+  await r.execute({ tasks: [{ task: "second task", role: "builder" }] });
   assert.equal(await status("w2"), "queued");
   await delay(200);
   const queued = (await r.status("w2")).details.jobs[0];
@@ -250,7 +255,7 @@ test("fake RPC pause gates new launches and resume keeps the process and job", {
 
 test("an in-flight wait for a queued job returns skipped when another job pauses", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ tasks: [{ task: "first task" }, { task: "second task" }] });
+  await r.execute({ tasks: [{ task: "first task", role: "builder" }, { task: "second task", role: "builder" }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")) && readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").includes('"type":"prompt"'));
   assert.equal((await r.status("w2")).details.jobs[0]?.status, "queued");
   const waiting = r.wait(["w2"], undefined, "any");
@@ -260,9 +265,9 @@ test("an in-flight wait for a queued job returns skipped when another job pauses
 
 test("a pause does not guard a queued submission", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ tasks: [{ task: "first task" }] });
+  await r.execute({ tasks: [{ task: "first task", role: "builder" }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")));
-  await r.execute({ tasks: [{ task: "queued task" }] });
+  await r.execute({ tasks: [{ task: "queued task", role: "builder" }] });
   const signal = AbortSignal.timeout(6000);
   while ((await r.status("w2")).details.jobs[0]?.status !== "queued") await delay(20, undefined, { signal });
   assert.equal((await r.control("pause", "w1")).details.status, "pausing");
@@ -275,7 +280,7 @@ test("a pause does not guard a queued submission", { skip: process.platform === 
 test("wait any returns completed jobs and leaves eligible jobs pending", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   const log = join(r.cwd, "rpc-events.jsonl");
-  await r.execute({ tasks: [{ task: "first task" }, { task: "second task" }] });
+  await r.execute({ tasks: [{ task: "first task", role: "builder" }, { task: "second task", role: "builder" }] });
   await until(() => existsSync(log) && readFileSync(log, "utf8").includes('"type":"prompt"'));
   const firstPid = JSON.parse(readFileSync(log, "utf8").split("\n")[0]!).pid;
   const waiting = r.wait(["w1", "w2"], undefined, "any");
@@ -297,7 +302,7 @@ test("wait any returns completed jobs and leaves eligible jobs pending", { skip:
 
 test("wait any skips paused and blocked jobs without reporting them pending", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ tasks: [{ task: "first task" }, { task: "second task" }] });
+  await r.execute({ tasks: [{ task: "first task", role: "builder" }, { task: "second task", role: "builder" }] });
   const log = join(r.cwd, "rpc-events.jsonl");
   await until(() => existsSync(log) && readFileSync(log, "utf8").includes('"type":"prompt"'));
   await r.control("pause", "w1");
@@ -313,7 +318,7 @@ test("fake RPC cancellation is permanent while paused or queued to resume", { sk
   for (const queuedResume of [false, true]) {
     await t.test(queuedResume ? "resuming" : "paused", async (t) => {
       const r = runtime(t, {}, true);
-      await r.execute({ tasks: [{ task: "first task" }] });
+      await r.execute({ tasks: [{ task: "first task", role: "builder" }] });
       await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")) && readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").includes('"type":"prompt"'));
       assert.equal((await r.control("pause", "w1")).details.status, "pausing");
       const signal = AbortSignal.timeout(6000);
@@ -324,7 +329,7 @@ test("fake RPC cancellation is permanent while paused or queued to resume", { sk
         assert.equal((await resume).details.status, "resuming");
         assert.equal((await cancel).details.status, "cancelling");
       } else {
-        await r.execute({ tasks: [{ task: "after cancel" }] });
+        await r.execute({ tasks: [{ task: "after cancel", role: "builder" }] });
         assert.equal((await r.status("w2")).details.jobs[0]?.status, "queued");
         assert.equal((await r.control("cancel", "w1")).details.status, "cancelling");
         writeFileSync(join(r.cwd, "release-workers"), "");
@@ -344,7 +349,7 @@ test("fake RPC restarts interrupted synthesis in the same process", { skip: proc
   const records = () => existsSync(join(r.cwd, "rpc-events.jsonl"))
     ? readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { pid: number; type: string; message?: string })
     : [];
-  await r.execute({ tasks: [{ task: "synthesis task" }] });
+  await r.execute({ tasks: [{ task: "synthesis task", role: "builder" }] });
   await until(() => records().filter((record) => record.type === "prompt").length === 2);
   assert.equal((await r.control("pause", "w1")).details.status, "pausing");
   const signal = AbortSignal.timeout(6000);
@@ -362,7 +367,7 @@ test("fake RPC restarts interrupted synthesis in the same process", { skip: proc
 
 test("fake RPC deadline expires while paused", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
-  await r.execute({ tasks: [{ task: "deadline task", timeoutMs: 1200 }] });
+  await r.execute({ tasks: [{ task: "deadline task", role: "builder", timeoutMs: 1200 }] });
   await until(() => existsSync(join(r.cwd, "rpc-events.jsonl")) && readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").includes('"type":"prompt"'));
   assert.equal((await r.control("pause", "w1")).details.status, "pausing");
   const signal = AbortSignal.timeout(6000);
@@ -376,7 +381,7 @@ test("fake RPC deadline expires while paused", { skip: process.platform === "win
 test("a paused worker that exits reports an error without a resume request", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
   const r = runtime(t, {}, true);
   const log = join(r.cwd, "rpc-events.jsonl");
-  await r.execute({ tasks: [{ task: "exit while paused" }] });
+  await r.execute({ tasks: [{ task: "exit while paused", role: "builder" }] });
   await until(() => existsSync(log) && readFileSync(log, "utf8").includes('"type":"prompt"'));
   const { pid } = JSON.parse(readFileSync(log, "utf8").split("\n")[0]!);
   await r.control("pause", "w1");

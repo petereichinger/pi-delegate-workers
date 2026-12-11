@@ -47,7 +47,7 @@ test("nested tool waits for sibling work, delegates through the shared coordinat
     } as any;
     handlers.get("tool_execution_start")!({ toolCallId: "delegate", toolName: "delegate_tasks" });
     handlers.get("tool_execution_start")!({ toolCallId: "sibling", toolName: "read" });
-    const running = tool.execute("delegate", { tasks: [{ task: "child" }] }, undefined, undefined, context);
+    const running = tool.execute("delegate", { tasks: [{ task: "child", role: "builder" }] }, undefined, undefined, context);
     await new Promise((resolve) => setTimeout(resolve, 20));
     await assert.rejects(resumeWorkerSlot(coordinator.endpoint, slot.token), /invalid request/);
     handlers.get("tool_execution_end")!({ toolCallId: "sibling", toolName: "read" });
@@ -64,7 +64,7 @@ test("nested tool waits for sibling work, delegates through the shared coordinat
     context.ui.setWidget = (_key: string, lines?: string[]) => {
       if (lines?.some((line) => line.includes("interrupt child"))) childQueued();
     };
-    const interrupted = tool.execute("interrupt", { tasks: [{ task: "interrupt child" }] }, controller.signal, undefined, context);
+    const interrupted = tool.execute("interrupt", { tasks: [{ task: "interrupt child", role: "builder" }] }, controller.signal, undefined, context);
     const blocker = await blockerPending;
     await queued;
     controller.abort();

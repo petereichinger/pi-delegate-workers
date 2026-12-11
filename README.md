@@ -188,12 +188,12 @@ A call can include multiple tasks:
 }
 ```
 
-Choose a `role` by whether the task needs the parent conversation and whether it may edit files:
+Every task requires an explicit `role`. The delegating agent chooses it based on whether the task needs the parent conversation and whether it may edit files:
 
 | Role | Conversation | Workspace access |
 | --- | --- | --- |
 | 󰅩 `implementer` | Fork | Read/write |
-| 󰣪 `builder` (default) | Fresh | Read/write |
+| 󰣪 `builder` | Fresh | Read/write |
 | 󰍉 `investigator` | Fork | Read-only |
 | 󰢨 `reviewer` | Fresh | Read-only |
 

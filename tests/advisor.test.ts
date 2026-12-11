@@ -248,7 +248,7 @@ test("tier aliases route workers and higher advisors obey global and per-task to
   await isolated(async () => {
     const h = harness();
     assert.deepEqual(routeWorkerTiers(config, "team", "fast"), { tier: tiers[0], higherTiers: tiers.slice(1) });
-    const route = (profile: "fast" | "deep", tools?: string[]) => routeTasks(h.ctx, [{ task: "inspect", profile, tools }], config)[0]!;
+    const route = (profile: "fast" | "deep", tools?: string[]) => routeTasks(h.ctx, [{ task: "inspect", role: "builder", profile, tools }], config)[0]!;
     assert.equal(route("fast").model, "test/small");
     assert.deepEqual(route("fast").advisorTiers, tiers.slice(1));
     assert.deepEqual(route("deep").advisorTiers, tiers.slice(2));

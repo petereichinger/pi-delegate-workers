@@ -1,8 +1,6 @@
 export const WORKER_ROLES = ["implementer", "builder", "investigator", "reviewer"] as const;
 export type WorkerRole = typeof WORKER_ROLES[number];
 
-export const DEFAULT_WORKER_ROLE: WorkerRole = "builder";
-
 export const WORKER_ROLE_POLICY = {
   implementer: { icon: "󰅩", history: "fork", workspace: "write" },
   builder: { icon: "󰣪", history: "fresh", workspace: "write" },
