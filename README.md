@@ -14,6 +14,7 @@ The parent agent decides what to delegate from normal prompts. Each subagent run
 - session-wide coordinator queues jobs across overlapping calls and limits concurrent execution
 - nested delegation by default, with a shared coordinator and descendant cancellation
 - per-profile model and thinking level configuration
+- a `features` configuration key to switch nesting, advisor consultations, and other options on or off
 - ordered model tiers with blocking, tool-free advisor consultations for eligible subagents
 - persistent `/advisor` selection for the parent agent without changing its session model
 - automatic model-set selection from the active parent model
@@ -119,6 +120,27 @@ For each task, model-set selection uses this precedence:
 
 Switching the active parent model updates automatic routing immediately. A transient message shows the initial configured model set and any later effective set change; configurations that use only baseline profiles do not add a startup message or persistent status item.
 
+### Feature flags
+
+The `features` object switches options on or off. Each value is a boolean, and the flags merge one by one across the configuration scopes.
+
+```json
+{
+  "features": {
+    "nesting": true,
+    "advisor": true
+  }
+}
+```
+
+| Flag | Default | When `false` |
+| --- | --- | --- |
+| `nesting` | `true` | Subagents cannot delegate. `delegate_tasks` is not available to them. |
+| `advisor` | `true` | `consult_advisor` and `/advisor` are not available, and subagents get no advisor tiers. |
+| `structuredOutput`, `artifacts`, `worktree`, `replicas` | `true`, `true`, `false`, `false` | Reserved for planned task options. They have no effect in this version. |
+
+A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
+
 A narrower scope can override one property while inheriting the rest:
 
 ```json
@@ -219,11 +241,10 @@ An eligible subagent can call `consult_advisor` with `{ "question": "Check this 
 
 A consultation makes one blocking, tool-free model call with a five-minute timeout. It does not change the subagent's model or start another delegation. Advisors cannot call tools, consult another advisor, or recursively escalate.
 
-The parent agent also has `consult_advisor`, controlled by `/advisor`:
+The parent agent also has `consult_advisor`, controlled by `/advisor`. Set `features.advisor` to `false` to disable all consultations, for the parent and for subagents. The `/advisor` command and both tools are then not available.
 
 - `/advisor <set>/<tier>` selects a named model-set tier, including a tier from another provider.
 - `/advisor auto` uses the current parent model at its next supported thinking level, or the same level if there is no higher supported level. This is the default.
-- `/advisor off` disables parent consultations.
 - `/advisor` with no arguments shows the saved selection and its current resolution.
 
 The parent selection persists in `getAgentDir()/extensions/delegate-advisor.json` (`<agent-dir>/extensions/delegate-advisor.json`). Resolution is dynamic: changes to the active parent model or thinking level affect `auto` without changing the saved selection. Selecting or consulting an advisor never changes the parent session model. Parent selection is separate from subagent tier escalation.
@@ -271,16 +292,15 @@ Finished results are available by ID for the last 50 jobs in the session. The to
 - `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
-- `PI_DELEGATE_MAX_DEPTH` — maximum delegation depth: `2` (default; allow one nested level) or `1` (disable nesting)
 - `PI_DELEGATE_EXTRA_ARGS` — additional CLI arguments for write roles; read-only roles only accept `--offline` from this setting
-- `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH` — internal: inherited by workers to use the parent's coordinator; do not set them manually
+- `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH`, `PI_DELEGATE_FEATURES`, `PI_DELEGATE_ADVISOR_TIERS` — internal: inherited by workers to use the parent's coordinator and feature flags; do not set them manually
 
 When a resolved profile controls the model or thinking level, conflicting `--provider`, `--model`, and `--thinking` entries are removed from `PI_DELEGATE_EXTRA_ARGS`. Worker mode and session selection flags are ignored. When the task or launcher controls the tool list, conflicting `--tools` entries are removed so extra arguments cannot widen it.
 
 ## Notes
 
 - Subagents run in the same CWD as the main session.
-- The session coordinator uses a private local socket (a named pipe on Windows). By default depth-one subagents can call `delegate_tasks`. Set `PI_DELEGATE_MAX_DEPTH=1` to disable nesting. The default subagent tool allowlist includes `delegate_tasks` at depth one; an explicit `PI_DELEGATE_TOOLS` or per-task `tools` list must include it to allow delegation. Depth-two subagents cannot delegate. An active subagent counts toward both limits; one waiting for children keeps its live-process slot but releases its active slot until its children finish. Root subagents reserve one live-process slot for children, so the live-process cap cannot prevent all nested work. Cancelling a parent stops its queued and running descendants. Parallel nested `delegate_tasks` calls in the same subagent are rejected; other tool calls must finish before that subagent releases its active slot. Top-level queued tasks appear in the parent's live widget and can be cancelled with `/cancel-worker <id>`. The live widget groups nested tasks immediately below their parent (for example, `w1`, `w1.1`, `w1.2`, `w2`); nested tasks also appear in their subagent's tool result. Cancelling a top-level parent also cancels its descendants. Results include `queue_wait_ms`. Closing the session stops its coordinator and subagents.
+- The session coordinator uses a private local socket (a named pipe on Windows). By default depth-one subagents can call `delegate_tasks`. Set `features.nesting` to `false` to disable nesting. The default subagent tool allowlist includes `delegate_tasks` at depth one; an explicit `PI_DELEGATE_TOOLS` or per-task `tools` list must include it to allow delegation. Depth-two subagents cannot delegate. An active subagent counts toward both limits; one waiting for children keeps its live-process slot but releases its active slot until its children finish. Root subagents reserve one live-process slot for children, so the live-process cap cannot prevent all nested work. Cancelling a parent stops its queued and running descendants. Parallel nested `delegate_tasks` calls in the same subagent are rejected; other tool calls must finish before that subagent releases its active slot. Top-level queued tasks appear in the parent's live widget and can be cancelled with `/cancel-worker <id>`. The live widget groups nested tasks immediately below their parent (for example, `w1`, `w1.1`, `w1.2`, `w2`); nested tasks also appear in their subagent's tool result. Cancelling a top-level parent also cancels its descendants. Results include `queue_wait_ms`. Closing the session stops its coordinator and subagents.
 - Worker stderr retained for error reports is limited to its last 8,192 characters. Error messages indicate when earlier stderr was truncated.
 - RPC stdout records are limited to 16 MiB each. An oversized record stops that worker and returns a protocol error instead of leaving its task waiting for completion.
 - A worker cannot start another prompt until an aborted prompt has settled. Task cancellation and deadlines dispose the worker process.

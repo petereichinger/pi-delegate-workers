@@ -16,7 +16,7 @@ import {
   routeWorkerTiers,
   saveAdvisorSetting,
 } from "../extensions/advisor.ts";
-import { decodeDelegateConfig, delegateConfigLoader, mergeDelegateConfigs } from "../extensions/config.ts";
+import { DEFAULT_FEATURES, FEATURES_ENV, decodeDelegateConfig, delegateConfigLoader, mergeDelegateConfigs } from "../extensions/config.ts";
 import type { DelegateTierConfig } from "../extensions/config.ts";
 import delegateWorkersExtension, { routeTasks } from "../extensions/index.ts";
 
@@ -102,33 +102,34 @@ function harness(entries: Entries = []) {
   };
 }
 
-test("advisor settings default to auto and persist auto, off, and explicit tiers", async () => {
+test("advisor settings default to auto and persist auto and explicit tiers", async () => {
   await isolated(async (dir) => {
     const path = join(dir, "nested", "advisor.json");
     assert.equal(await readAdvisorSetting(path), "auto");
-    for (const value of ["off", "team/review", "auto"]) {
+    for (const value of ["team/review", "auto"]) {
       await saveAdvisorSetting(value, path);
       assert.equal(await readAdvisorSetting(path), value);
       assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { advisor: value });
       if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
     }
-    await assert.rejects(saveAdvisorSetting("team/review/extra", path), /Expected auto, off/);
+    await assert.rejects(saveAdvisorSetting("team/review/extra", path), /Expected auto or/);
     assert.equal(await readAdvisorSetting(path), "auto");
     await writeFile(path, '{"advisor":"invalid"}');
     await assert.rejects(readAdvisorSetting(path), /Cannot read advisor setting/);
+    await writeFile(path, '{"advisor":"off"}');
+    await assert.rejects(
+      readAdvisorSetting(path),
+      /Cannot read advisor setting.*Set features\.advisor to false/,
+    );
+    await assert.rejects(saveAdvisorSetting("off", path), /Set features\.advisor to false/);
   });
 });
 
-test("main advisor obeys persisted off and explicit selection across registrations", async (t) => {
+test("main advisor obeys a persisted explicit selection across registrations", async (t) => {
   t.mock.method(delegateConfigLoader, "load", async () => ({ config }));
   await isolated(async () => {
     const first = harness();
     registerAdvisor(first.pi);
-    await first.commands.get("advisor")!.handler("off", first.ctx as any);
-    assert.equal(await readAdvisorSetting(), "off");
-    await assert.rejects(first.consult({ question: "Which invariant?" }), /consultation is off/);
-    assert.equal(first.calls.length, 0);
-
     await first.commands.get("advisor")!.handler("team/review", first.ctx as any);
     assert.equal(await readAdvisorSetting(), "team/review");
     const second = harness();
@@ -173,7 +174,6 @@ test("automatic advisor uses the next supported thinking level and follows model
 
 test("worker advisor defaults to next tier, permits jumps, and rejects current or lower tiers", async () => {
   await isolated(async () => {
-    await saveAdvisorSetting("off");
     const h = harness();
     registerAdvisor(h.pi, tiers.slice(1));
     assert.equal(h.commands.has("advisor"), false);
@@ -254,6 +254,10 @@ test("tier aliases route workers and higher advisors obey global and per-task to
     assert.deepEqual(route("deep").advisorTiers, tiers.slice(2));
     assert.equal(route("fast", ["read"]).advisorTiers, undefined);
     assert.deepEqual(route("fast", ["read", ADVISOR_TOOL]).advisorTiers, tiers.slice(1));
+    process.env[FEATURES_ENV] = JSON.stringify({ ...DEFAULT_FEATURES, advisor: false });
+    assert.equal(route("fast").advisorTiers, undefined);
+    assert.throws(() => route("fast", ["read", ADVISOR_TOOL]), /consult_advisor is disabled \(features\.advisor\)/);
+    delete process.env[FEATURES_ENV];
     process.env.PI_DELEGATE_TOOLS = "read";
     assert.equal(route("fast").advisorTiers, undefined);
     assert.throws(() => route("fast", [ADVISOR_TOOL]), /subset of the subagent allowlist/);
@@ -267,7 +271,6 @@ test("extension registers inherited worker advisors even at maximum delegation d
     process.env.PI_DELEGATE_COORDINATOR_ENDPOINT = "mock-endpoint";
     process.env.PI_DELEGATE_WORKER_TOKEN = "mock-token";
     process.env.PI_DELEGATE_WORKER_DEPTH = "2";
-    process.env.PI_DELEGATE_MAX_DEPTH = "2";
     process.env[ADVISOR_TIERS_ENV] = JSON.stringify(tiers.slice(1));
     assert.deepEqual(inheritedAdvisorTiers(process.env[ADVISOR_TIERS_ENV]), tiers.slice(1));
     const h = harness();

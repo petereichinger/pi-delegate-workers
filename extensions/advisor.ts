@@ -52,8 +52,11 @@ export function inheritedAdvisorTiers(raw: string | undefined): DelegateTierConf
 }
 
 function parseAdvisorSetting(value: unknown): string {
-  if (typeof value === "string" && (value === "auto" || value === "off" || SETTING_PATTERN.test(value))) return value;
-  throw new Error("Expected auto, off, or <model-set>/<tier>.");
+  if (value === "off") {
+    throw new Error('The "off" setting was removed. Set features.advisor to false in the configuration to disable consultations.');
+  }
+  if (typeof value === "string" && (value === "auto" || SETTING_PATTERN.test(value))) return value;
+  throw new Error("Expected auto or <model-set>/<tier>.");
 }
 
 function settingsPath() {
@@ -61,11 +64,17 @@ function settingsPath() {
 }
 
 export async function readAdvisorSetting(path = settingsPath()): Promise<string> {
+  let value: unknown;
   try {
-    return parseAdvisorSetting(JSON.parse(await readFile(path, "utf8"))?.advisor);
+    value = JSON.parse(await readFile(path, "utf8"))?.advisor;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return "auto";
     throw new Error(`Cannot read advisor setting at ${path}: ${String(error)}`, { cause: error });
+  }
+  try {
+    return parseAdvisorSetting(value);
+  } catch (error) {
+    throw new Error(`Cannot read advisor setting at ${path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
 }
 
@@ -98,7 +107,6 @@ function tierTarget(ctx: ExtensionContext, tier: DelegateTierConfig): AdvisorTar
 }
 
 async function mainTarget(ctx: ExtensionContext, setting: string, current: ThinkingLevel): Promise<AdvisorTarget> {
-  if (setting === "off") throw new Error("Main-session consultation is off. Use /advisor auto or select a tier.");
   if (setting === "auto") {
     if (!ctx.model) throw new Error("No active model for automatic consultation.");
     return { model: ctx.model, thinkingLevel: nextAdvisorThinkingLevel(ctx.model, current) };
@@ -157,18 +165,19 @@ export function advisorContext(entries: ReturnType<ExtensionContext["sessionMana
   return excerpts.reverse().join("\n\n");
 }
 
-export function registerAdvisor(pi: ExtensionAPI, workerTiers?: DelegateTierConfig[]) {
+export function registerAdvisor(
+  pi: ExtensionAPI,
+  workerTiers?: DelegateTierConfig[],
+  enabled: () => boolean = () => true,
+) {
   if (workerTiers === undefined) pi.registerCommand("advisor", {
-    description: "Show or save the main advisor: <model-set>/<tier>, auto, or off",
+    description: "Show or save the main advisor: <model-set>/<tier> or auto",
     async handler(args, ctx) {
       try {
+        if (!enabled()) throw new Error("The advisor is disabled (features.advisor).");
         const arg = args.trim();
         const setting = arg ? parseAdvisorSetting(arg) : await readAdvisorSetting();
-        if (arg && (setting === "off" || setting === "auto")) await saveAdvisorSetting(setting);
-        if (setting === "off") {
-          ctx.ui.notify("Advisor: off", "info");
-          return;
-        }
+        if (arg && setting === "auto") await saveAdvisorSetting(setting);
         try {
           const target = await mainTarget(ctx, setting, ctx.thinkingLevel ?? pi.getThinkingLevel());
           if (arg && setting !== "auto") await saveAdvisorSetting(setting);
@@ -191,7 +200,6 @@ export function registerAdvisor(pi: ExtensionAPI, workerTiers?: DelegateTierConf
     promptSnippet: "Consult a second model or thinking level when a specific blocker warrants it.",
     promptGuidelines: [
       "Use consult_advisor for a difficult decision or recurring blocker, not as a routine step. State what you tried and what you need to decide. Verify the advice before acting.",
-      ...(workerTiers === undefined ? ["Do not retry consultation when the user has turned the advisor off."] : []),
     ],
     parameters: Type.Object({
       question: Type.String({ minLength: 1, maxLength: QUESTION_LIMIT, description: "Specific blocker or decision to review" }),

@@ -16,6 +16,8 @@ import {
   type ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import { ADVISOR_TOOL } from "../extensions/advisor.ts";
+import { DEFAULT_FEATURES, delegateConfigLoader, type ResolvedDelegateConfig } from "../extensions/config.ts";
 import delegateWorkersExtension from "../extensions/index.ts";
 
 function runtime(t: TestContext, settings = {}, fakeRpc = false) {
@@ -57,12 +59,15 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   let waitTool: Pick<typeof tool, "execute">;
   const controls = new Map<string, Pick<typeof tool, "execute">>();
   const communication = new Map<string, Pick<typeof tool, "execute">>();
+  const registeredTools = new Set<string>(["read"]);
+  const activeTools = new Set<string>(["read"]);
   delegateWorkersExtension({
     events,
     getSettings: () => settings,
     on: (name: string, handler: () => Promise<void>) => handlers.set(name, handler),
     registerCommand: (name: string, command: never) => commands.set(name, command),
     registerTool: (definition: typeof tool & { name: string }) => {
+      registeredTools.add(definition.name);
       if (definition.name === "delegate_tasks") tool = definition;
       if (definition.name === "delegate_status") statusTool = definition;
       if (definition.name === "delegate_wait") waitTool = definition;
@@ -70,6 +75,9 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
       if (["delegate_pause", "delegate_resume", "delegate_cancel"].includes(definition.name)) controls.set(definition.name, definition);
     },
     registerMessageRenderer: (name: string, renderer: MessageRenderer) => renderers.set(name, renderer),
+    getActiveTools: () => [...activeTools],
+    getAllTools: () => [...registeredTools].map((name) => ({ name })),
+    setActiveTools: (names: string[]) => { activeTools.clear(); names.forEach((name) => activeTools.add(name)); },
     appendUsage: (record: (typeof usageRecords)[number]) => usageRecords.push(record),
     sendMessage: (message: Omit<(typeof messages)[number], "options">, options: { triggerTurn: boolean }) => messages.push({ ...message, options }),
   } as unknown as ExtensionAPI);
@@ -85,6 +93,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   });
   return {
     cwd, messages, notifications, usageRecords, stop,
+    activeTools: () => [...activeTools].sort(),
     setIdle: (value: boolean) => { idle = value; },
     reply: (questionId: string, message: string) => communication.get("delegate_reply")!.execute("reply-call", { questionId, message }, undefined, undefined, ctx),
     settle: (aborted: boolean) => handlers.get("agent_settled")!({ type: "agent_settled", aborted }, ctx),
@@ -113,6 +122,20 @@ async function until(condition: () => boolean) {
   const signal = AbortSignal.timeout(6000);
   while (!condition()) await delay(20, undefined, { signal });
 }
+
+test("session start applies the advisor flag to the parent tools", async (t) => {
+  const r = runtime(t);
+  const load = delegateConfigLoader.load.bind(delegateConfigLoader);
+  let features: ResolvedDelegateConfig["features"] = { ...DEFAULT_FEATURES, advisor: false };
+  t.mock.method(delegateConfigLoader, "load", async (ctx: ExtensionToolContext) => ({
+    ...(await load(ctx)), config: { ...(await load(ctx)).config, features },
+  }));
+  await r.start();
+  assert.equal(r.activeTools().includes(ADVISOR_TOOL), false);
+  features = DEFAULT_FEATURES;
+  await r.start();
+  assert.deepEqual(r.activeTools(), ["read", ADVISOR_TOOL].sort());
+});
 
 test("submission rejects a task without a role", async (t) => {
   const r = runtime(t);

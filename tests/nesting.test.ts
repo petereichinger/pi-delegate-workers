@@ -17,7 +17,7 @@ test("nested tool waits for sibling work, delegates through the shared coordinat
   const slot = await coordinator.acquire();
   const names = [
     "PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_TOKEN", "PI_DELEGATE_WORKER_DEPTH",
-    "PI_DELEGATE_MAX_DEPTH", "PI_DELEGATE_PI_BIN", "PI_DELEGATE_TOOLS",
+    "PI_DELEGATE_PI_BIN", "PI_DELEGATE_TOOLS",
   ] as const;
   const previous = names.map((name) => process.env[name]);
   const originalLoad = delegateConfigLoader.load;
@@ -25,7 +25,6 @@ test("nested tool waits for sibling work, delegates through the shared coordinat
     process.env.PI_DELEGATE_COORDINATOR_ENDPOINT = coordinator.endpoint;
     process.env.PI_DELEGATE_WORKER_TOKEN = slot.token;
     process.env.PI_DELEGATE_WORKER_DEPTH = "1";
-    process.env.PI_DELEGATE_MAX_DEPTH = "2";
     process.env.PI_DELEGATE_PI_BIN = "no-such-pi-delegate-binary";
     delete process.env.PI_DELEGATE_TOOLS;
     (delegateConfigLoader as any).load = async () => ({ config, warnings: [] });

@@ -32,7 +32,7 @@ Add a `features` object to the configuration. It is a root field, next to `profi
 
 ### Rules
 
-- Each key is a boolean. Unknown keys and non-boolean values are rejected when the configuration is decoded.
+- Each key is a boolean. A non-boolean value is rejected when the configuration is decoded. An unknown key is ignored with a warning, the same as an unknown field elsewhere in the configuration.
 - Files are merged per key. A narrower scope can set `features.worktree` to `true` and inherit the other keys.
 - A disabled feature is absent: its tool parameters are removed from the tool schema, its prompt text is removed, and its tools are not registered. The model cannot see it.
 - If the model still sends a disabled option or tool, the call fails with a message that names the flag, for example: `Replicas are disabled (features.replicas).`
@@ -55,7 +55,7 @@ An explicit tool list (`PI_DELEGATE_TOOLS` or per-task `tools`) that names a too
 
 These settings are removed. There is no compatibility path.
 
-- **`PI_DELEGATE_MAX_DEPTH`**: use `features.nesting`. Remove the environment variable, its validation, and its README entry. The internal `PI_DELEGATE_WORKER_DEPTH` stays.
+- **`PI_DELEGATE_MAX_DEPTH`**: use `features.nesting`. Remove the environment variable, its validation, and its README entry. The internal `PI_DELEGATE_WORKER_DEPTH` stays. The parent process passes the resolved flags to each worker process in the internal environment variable `PI_DELEGATE_FEATURES` as a JSON object, so that a worker uses the flags of its parent session.
 - **`/advisor off`**: use `features.advisor`. Remove `off` from the `/advisor` command, from the saved selection file, and from the tool schema. A saved selection of `off` fails to load with a message that points to `features.advisor`. The `/advisor` command keeps `<model-set>/<tier>` and `auto`.
 
 ### Implementation

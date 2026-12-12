@@ -32,6 +32,28 @@ export type DelegateModelSetConfig = {
   profileTiers?: Partial<Record<ProfileName, string>>;
 };
 
+export const FEATURE_NAMES = [
+  "nesting",
+  "advisor",
+  "structuredOutput",
+  "artifacts",
+  "worktree",
+  "replicas",
+] as const;
+export type FeatureName = (typeof FEATURE_NAMES)[number];
+export type FeatureFlags = Record<FeatureName, boolean>;
+
+export const DEFAULT_FEATURES: FeatureFlags = {
+  nesting: true,
+  advisor: true,
+  structuredOutput: true,
+  artifacts: true,
+  worktree: false,
+  replicas: false,
+};
+
+export const FEATURES_ENV = "PI_DELEGATE_FEATURES";
+
 export type ParentModelRoute = {
   models: string[];
   modelSet: string;
@@ -44,6 +66,7 @@ export type DelegateConfig = {
   defaultModelSet?: string | null;
   modelSets?: Record<string, DelegateModelSetConfig | null>;
   parentModelRoutes?: ParentModelRoute[] | null;
+  features?: Partial<FeatureFlags>;
 };
 
 export type ResolvedDelegateConfig = {
@@ -53,6 +76,7 @@ export type ResolvedDelegateConfig = {
   defaultModelSet?: string;
   modelSets: Record<string, DelegateModelSetConfig>;
   parentModelRoutes: ParentModelRoute[];
+  features: FeatureFlags;
 };
 
 export type LoadedDelegateConfig = {
@@ -74,11 +98,13 @@ const ROOT_FIELDS = new Set([
   "defaultModelSet",
   "modelSets",
   "parentModelRoutes",
+  "features",
 ]);
 const PROFILE_FIELDS = new Set(["model", "thinkingLevel"]);
 const MODEL_SET_FIELDS = new Set(["profiles", "tiers"]);
 const TIER_FIELDS = new Set(["id", "model", "thinkingLevel", "advisorOnly"]);
 const ROUTE_FIELDS = new Set(["models", "modelSet"]);
+const FEATURE_NAME_SET = new Set<string>(FEATURE_NAMES);
 const MODEL_SET_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const MODEL_PATTERN = /^[^/\s]+\/[^/\s][^\s]*$/;
 
@@ -237,6 +263,27 @@ function decodeModelSet(
   return decoded;
 }
 
+function decodeFeature(
+  value: unknown,
+  label: string,
+): boolean {
+  if (typeof value !== "boolean") throw new TypeError(`${label} must be a boolean`);
+  return value;
+}
+
+function decodeFeatures(rawFeatures: unknown, warnings: string[]): Partial<FeatureFlags> {
+  const features = objectValue(rawFeatures, "features");
+  const decoded: Partial<FeatureFlags> = {};
+  for (const [name, value] of Object.entries(features)) {
+    if (!FEATURE_NAME_SET.has(name)) {
+      warnings.push(`unknown features flag ignored: ${name}`);
+      continue;
+    }
+    decoded[name as FeatureName] = decodeFeature(value, `features.${name}`);
+  }
+  return decoded;
+}
+
 export function decodeDelegateConfig(value: unknown): {
   value: DelegateConfig;
   warnings: string[];
@@ -326,6 +373,10 @@ export function decodeDelegateConfig(value: unknown): {
     }
   }
 
+  if (root.features !== undefined) {
+    config.features = decodeFeatures(root.features, warnings);
+  }
+
   return { value: config, warnings };
 }
 
@@ -357,11 +408,13 @@ export function mergeDelegateConfigs(
     },
     modelSets: {},
     parentModelRoutes: [],
+    features: { ...DEFAULT_FEATURES },
   };
 
   for (const config of configs) {
     if (!config) continue;
     if (config.defaultProfile) merged.defaultProfile = config.defaultProfile;
+    Object.assign(merged.features, config.features);
     mergeProfiles(merged.profiles, config.profiles);
 
     if (Object.hasOwn(config, "defaultModelSet")) {
@@ -492,3 +545,14 @@ export function createDelegateConfigLoader(options: {
 }
 
 export const delegateConfigLoader = createDelegateConfigLoader();
+
+export function parseFeatureFlags(value: string | undefined): FeatureFlags {
+  if (value === undefined) return { ...DEFAULT_FEATURES };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch (error) {
+    throw new Error(`${FEATURES_ENV} must be a JSON object of feature booleans`, { cause: error });
+  }
+  return { ...DEFAULT_FEATURES, ...decodeFeatures(parsed, []) };
+}

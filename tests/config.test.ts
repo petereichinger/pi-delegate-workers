@@ -6,7 +6,9 @@ import test from "node:test";
 import {
   createDelegateConfigLoader,
   decodeDelegateConfig,
+  DEFAULT_FEATURES,
   mergeDelegateConfigs,
+  parseFeatureFlags,
 } from "../extensions/config.ts";
 
 test("decodes and deeply merges profile overrides including null clears", () => {
@@ -376,4 +378,28 @@ test("loads global, repository, and directory config in precedence order", async
     model: "openai/small",
     thinkingLevel: "low",
   });
+});
+
+test("features use their defaults and merge per flag across scopes", () => {
+  assert.deepEqual(mergeDelegateConfigs([]).features, DEFAULT_FEATURES);
+  const global = decodeDelegateConfig({ features: { worktree: true, nesting: false } }).value;
+  const directory = decodeDelegateConfig({ features: { nesting: true } }).value;
+  assert.deepEqual(mergeDelegateConfigs([global]).features, { ...DEFAULT_FEATURES, worktree: true, nesting: false });
+  assert.deepEqual(mergeDelegateConfigs([global, directory]).features, { ...DEFAULT_FEATURES, worktree: true });
+});
+
+test("features reject non-boolean flags and warn about unknown flags", () => {
+  assert.throws(() => decodeDelegateConfig({ features: [] }), /features must be an object/);
+  assert.throws(() => decodeDelegateConfig({ features: { replicas: "yes" } }), /features\.replicas must be a boolean/);
+  const { value, warnings } = decodeDelegateConfig({ features: { artifact: true } });
+  assert.deepEqual(value.features, {});
+  assert.deepEqual(warnings, ["unknown features flag ignored: artifact"]);
+});
+
+test("the inherited feature environment variable must be a JSON object", () => {
+  assert.deepEqual(parseFeatureFlags(undefined), DEFAULT_FEATURES);
+  assert.deepEqual(parseFeatureFlags(JSON.stringify({ nesting: false })), { ...DEFAULT_FEATURES, nesting: false });
+  assert.deepEqual(parseFeatureFlags('{"unknown":true}'), DEFAULT_FEATURES);
+  assert.throws(() => parseFeatureFlags("nesting"), /PI_DELEGATE_FEATURES must be a JSON object/);
+  assert.throws(() => parseFeatureFlags('{"advisor":"yes"}'), /features\.advisor must be a boolean/);
 });

@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Check } from "typebox/value";
 import delegateWorkersExtension, { routeTasks } from "../extensions/index.ts";
-import type { ResolvedDelegateConfig } from "../extensions/config.ts";
+import { ADVISOR_TOOL } from "../extensions/advisor.ts";
+import { DEFAULT_FEATURES, FEATURES_ENV, type ResolvedDelegateConfig } from "../extensions/config.ts";
 
 const config: ResolvedDelegateConfig = {
   version: 1,
@@ -10,21 +11,17 @@ const config: ResolvedDelegateConfig = {
   profiles: { fast: {}, balanced: {}, deep: {} },
   modelSets: {},
   parentModelRoutes: [],
+  features: { ...DEFAULT_FEATURES },
 };
 
-function withWorkerEnvironment(parentDepth: number, tools: string | undefined, run: () => void) {
-  const names = [
-    "PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_TOKEN",
-    "PI_DELEGATE_WORKER_DEPTH", "PI_DELEGATE_MAX_DEPTH", "PI_DELEGATE_TOOLS",
-  ] as const;
+export function withEnvironment(values: Record<string, string | undefined>, run: () => void) {
+  const names = Object.keys(values);
   const previous = names.map((name) => process.env[name]);
   try {
-    delete process.env.PI_DELEGATE_COORDINATOR_ENDPOINT;
-    delete process.env.PI_DELEGATE_WORKER_TOKEN;
-    process.env.PI_DELEGATE_WORKER_DEPTH = String(parentDepth);
-    process.env.PI_DELEGATE_MAX_DEPTH = "2";
-    if (tools === undefined) delete process.env.PI_DELEGATE_TOOLS;
-    else process.env.PI_DELEGATE_TOOLS = tools;
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     run();
   } finally {
     for (const [index, name] of names.entries()) {
@@ -35,17 +32,70 @@ function withWorkerEnvironment(parentDepth: number, tools: string | undefined, r
   }
 }
 
-function registeredTool(name = "delegate_tasks") {
-  let tool: any;
+export function featuresEnv(overrides: Partial<typeof DEFAULT_FEATURES> = {}) {
+  return JSON.stringify({ ...DEFAULT_FEATURES, ...overrides });
+}
+
+function withWorkerEnvironment(
+  parentDepth: number,
+  tools: string | undefined,
+  run: () => void,
+  features: Partial<typeof DEFAULT_FEATURES> = {},
+) {
+  withEnvironment({
+    PI_DELEGATE_COORDINATOR_ENDPOINT: undefined,
+    PI_DELEGATE_WORKER_TOKEN: undefined,
+    PI_DELEGATE_WORKER_DEPTH: String(parentDepth),
+    [FEATURES_ENV]: featuresEnv(features),
+    PI_DELEGATE_TOOLS: tools,
+  }, run);
+}
+
+function registered(...names: string[]) {
+  const tools = new Map<string, any>();
+  const commands: string[] = [];
   delegateWorkersExtension({
     on: () => undefined,
-    registerCommand: () => undefined,
+    registerCommand: (name: string) => { commands.push(name); },
     registerMessageRenderer: () => undefined,
-    registerTool: (registered: { name: string }) => {
-      if (registered.name === name) tool = registered;
-    },
+    registerTool: (registered: { name: string }) => { tools.set(registered.name, registered); },
   } as any);
-  return tool;
+  for (const name of names) assert.equal(tools.has(name), true, `${name} is registered`);
+  return { tools, commands };
+}
+
+test("a disabled feature removes its tools and its command", () => {
+  withWorkerEnvironment(0, undefined, () => {
+    assert.equal(registered("consult_advisor").commands.includes("advisor"), true);
+  });
+  withWorkerEnvironment(0, undefined, () => {
+    const { tools, commands } = registered("delegate_tasks");
+    assert.equal(tools.has("consult_advisor"), false);
+    assert.equal(commands.includes("advisor"), false);
+  }, { advisor: false });
+});
+
+test("tool lists reject the tools of a disabled feature", () => {
+  const context = { model: undefined } as any;
+  withWorkerEnvironment(0, undefined, () => {
+    assert.throws(
+      () => routeTasks(context, [{ task: "nested", role: "builder", tools: ["read", "delegate_tasks"] }], config),
+      /delegate_tasks is disabled \(features\.nesting\)/,
+    );
+  }, { nesting: false });
+  withWorkerEnvironment(0, "read,consult_advisor", () => {
+    assert.throws(
+      () => routeTasks(context, [{ task: "review", role: "reviewer" }], config),
+      /consult_advisor is disabled \(features\.advisor\)/,
+    );
+  }, { advisor: false });
+  withWorkerEnvironment(0, "read,bash", () => {
+    assert.doesNotThrow(() => routeTasks(context, [{ task: "build", role: "builder" }], config));
+  });
+});
+
+function registeredTool(name = "delegate_tasks") {
+  return registered(name).tools.get(name);
 }
 
 for (const workerDepth of [1, 2]) {
@@ -103,41 +153,28 @@ test("guidance distinguishes role history and read-only access", () => {
     assert.match(guidelines, /investigator continues an inquiry read-only/);
     assert.match(guidelines, /reviewer starts fresh and read-only/);
     assert.match(guidelines, /Investigators and reviewers cannot run shell commands, discover extension tools, modify files, or delegate/);
+    assert.match(guidelines, /can delegate to one more level while features\.nesting is on/);
+    assert.match(guidelines, /get consult_advisor while features\.advisor is on/);
   });
 });
 
 test("nesting is enabled at depth one by default, disabled at depth two or with max depth one", () => {
-  const names = ["PI_DELEGATE_COORDINATOR_ENDPOINT", "PI_DELEGATE_WORKER_TOKEN", "PI_DELEGATE_WORKER_DEPTH", "PI_DELEGATE_MAX_DEPTH", "PI_DELEGATE_ADVISOR_TIERS"] as const;
-  const previous = names.map((name) => process.env[name]);
-  try {
-    delete process.env.PI_DELEGATE_ADVISOR_TIERS;
-    process.env.PI_DELEGATE_COORDINATOR_ENDPOINT = "inherited-endpoint";
-    process.env.PI_DELEGATE_WORKER_TOKEN = "worker-token";
-    delete process.env.PI_DELEGATE_MAX_DEPTH;
-    const tools: string[] = [];
-    const pi = {
-      on: () => undefined,
-      registerCommand: () => undefined,
-      registerMessageRenderer: () => undefined,
-      registerTool: (tool: { name: string }) => { tools.push(tool.name); },
-    } as any;
-    process.env.PI_DELEGATE_WORKER_DEPTH = "1";
-    delegateWorkersExtension(pi);
-    assert.deepEqual(tools.splice(0), ["delegate_report", "delegate_tasks"]);
-    process.env.PI_DELEGATE_WORKER_DEPTH = "2";
-    delegateWorkersExtension(pi);
-    assert.deepEqual(tools.splice(0), []);
-    process.env.PI_DELEGATE_WORKER_DEPTH = "1";
-    process.env.PI_DELEGATE_MAX_DEPTH = "1";
-    delegateWorkersExtension(pi);
-    assert.deepEqual(tools.splice(0), ["delegate_report"]);
-  } finally {
-    for (const [index, name] of names.entries()) {
-      const value = previous[index];
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-  }
+  const base = {
+    PI_DELEGATE_ADVISOR_TIERS: undefined,
+    PI_DELEGATE_COORDINATOR_ENDPOINT: "inherited-endpoint",
+    PI_DELEGATE_WORKER_TOKEN: "worker-token",
+    [FEATURES_ENV]: featuresEnv(),
+  };
+  const names = () => [...registered().tools.keys()].sort();
+  withEnvironment({ ...base, PI_DELEGATE_WORKER_DEPTH: "1" }, () => {
+    assert.deepEqual(names(), ["delegate_report", "delegate_tasks"]);
+  });
+  withEnvironment({ ...base, PI_DELEGATE_WORKER_DEPTH: "2" }, () => {
+    assert.deepEqual(names(), []);
+  });
+  withEnvironment({ ...base, PI_DELEGATE_WORKER_DEPTH: "1", [FEATURES_ENV]: featuresEnv({ nesting: false }) }, () => {
+    assert.deepEqual(names(), ["delegate_report"]);
+  });
 });
 
 test("delegate_tasks accepts structured tasks without a legacy string adapter", () => {

@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { ADVISOR_TIERS_ENV } from "./advisor.ts";
-import type { DelegateTierConfig, ThinkingLevel } from "./config.ts";
+import { FEATURES_ENV, type DelegateTierConfig, type FeatureFlags, type ThinkingLevel } from "./config.ts";
 import type { RpcUiDialogQueue } from "./ui-dialog-queue.ts";
 import { openWorkerHistory } from "./worker-history.ts";
 import { READ_ONLY_TOOLS } from "./worker-roles.ts";
@@ -306,7 +306,7 @@ export function createRpcWorker(options: {
   advisorTiers?: DelegateTierConfig[];
   workerToken?: string;
   workerDepth?: number;
-  maxDepth?: number;
+  features?: FeatureFlags;
   ui?: RpcUi;
   uiPrefix?: string;
   onDelegateWidget?: (lines?: string[]) => void;
@@ -330,7 +330,7 @@ export function createRpcWorker(options: {
       enforceTools: options.enforceTools,
       readOnly: options.readOnly,
       history,
-      nestedDelegation: options.maxDepth === 2 && options.workerDepth === 1 && options.tools.includes("delegate_tasks"),
+      nestedDelegation: !!options.features?.nesting && options.workerDepth === 1 && options.tools.includes("delegate_tasks"),
       consultation: !!options.coordinatorEndpoint && !!options.advisorTiers?.length,
     }),
     {
@@ -342,7 +342,7 @@ export function createRpcWorker(options: {
         PI_DELEGATE_WORKER_TOKEN: options.workerToken,
         PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
         PI_DELEGATE_WORKER_DEPTH: String(options.workerDepth),
-        PI_DELEGATE_MAX_DEPTH: String(options.maxDepth),
+        [FEATURES_ENV]: JSON.stringify(options.features),
         [ADVISOR_TIERS_ENV]: options.advisorTiers?.length ? JSON.stringify(options.advisorTiers) : undefined,
       } } : {}),
     }

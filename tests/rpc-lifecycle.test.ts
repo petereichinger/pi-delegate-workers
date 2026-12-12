@@ -3,6 +3,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { ADVISOR_TIERS_ENV, ADVISOR_TOOL } from "../extensions/advisor.ts";
+import { DEFAULT_FEATURES, FEATURES_ENV } from "../extensions/config.ts";
 import { runTask } from "../extensions/index.ts";
 import { createRpcWorker } from "../extensions/rpc-worker.ts";
 import { createRpcUiDialogQueue } from "../extensions/ui-dialog-queue.ts";
@@ -186,12 +187,12 @@ test("background agents forward dialogs through the shared queue without changin
     { task: "requires approval", profile: "balanced", role: "builder", modelSetSource: "none" }, "w1",
     {
       background: true,
-      maxDepth: 2,
+      features: DEFAULT_FEATURES,
       uiDialogQueue: queue,
       reportInputStatus: (active) => { statuses.push(active); },
       createWorker: (options) => {
         assert.equal(options.uiDialogQueue, queue);
-        assert.equal(options.maxDepth, 2);
+        assert.deepEqual(options.features, DEFAULT_FEATURES);
         assert.equal(options.tools.includes("delegate_tasks"), true);
         assert.equal(options.enforceTools, true);
         return createRpcWorker({
@@ -499,11 +500,11 @@ test("nested workers inherit coordinator identity, but depth-two workers cannot 
   };
   const parent = createRpcWorker({
     cwd: process.cwd(), tools: ["read", "delegate_tasks"], coordinatorEndpoint: "endpoint",
-    workerToken: "token-one", workerDepth: 1, maxDepth: 2, uiPrefix: "w5", spawnWorker,
+    workerToken: "token-one", workerDepth: 1, features: DEFAULT_FEATURES, uiPrefix: "w5", spawnWorker,
   });
   const child = createRpcWorker({
     cwd: process.cwd(), tools: ["read"], coordinatorEndpoint: "endpoint",
-    workerToken: "token-two", workerDepth: 2, maxDepth: 2, spawnWorker,
+    workerToken: "token-two", workerDepth: 2, features: DEFAULT_FEATURES, spawnWorker,
   });
   try {
     assert.equal(launches[0]!.args.includes("--extension"), true);
@@ -513,6 +514,8 @@ test("nested workers inherit coordinator identity, but depth-two workers cannot 
     assert.equal(launches[0]!.env?.PI_DELEGATE_WORKER_TOKEN, "token-one");
     assert.equal(launches[0]!.env?.PI_DELEGATE_PARENT_WORKER_ID, "w5");
     assert.equal(launches[1]!.env?.PI_DELEGATE_WORKER_TOKEN, "token-two");
+    assert.equal(launches[0]!.env?.PI_DELEGATE_MAX_DEPTH, undefined);
+    assert.deepEqual(JSON.parse(launches[0]!.env![FEATURES_ENV]!), DEFAULT_FEATURES);
   } finally {
     parent.dispose();
     child.dispose();
@@ -526,7 +529,7 @@ test("worker launches pass only the worker's advisor tiers, even without nested 
   const launches: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
   const options: Parameters<typeof createRpcWorker>[0] = {
     cwd: process.cwd(), tools: ["read"], coordinatorEndpoint: "endpoint",
-    workerToken: "worker-token", workerDepth: 2, maxDepth: 2,
+    workerToken: "worker-token", workerDepth: 2, features: DEFAULT_FEATURES,
     spawnWorker(_bin, args, spawnOptions) {
       launches.push({ args, env: spawnOptions.env });
       return spawn(process.execPath, [fixture, "stall"], spawnOptions);
