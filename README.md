@@ -241,7 +241,7 @@ An eligible subagent can call `consult_advisor` with `{ "question": "Check this 
 
 A consultation makes one blocking, tool-free model call with a five-minute timeout. It does not change the subagent's model or start another delegation. Advisors cannot call tools, consult another advisor, or recursively escalate.
 
-The parent agent also has `consult_advisor`, controlled by `/advisor`. Set `features.advisor` to `false` to disable all consultations, for the parent and for subagents. The `/advisor` command and both tools are then not available.
+The parent agent also has `consult_advisor`, controlled by `/advisor`. Set `features.advisor` to `false` to disable all consultations, for the parent and for subagents. The `/advisor` command and the tools are then not available, and a saved `/advisor` selection of `off` is no longer accepted.
 
 - `/advisor <set>/<tier>` selects a named model-set tier, including a tier from another provider.
 - `/advisor auto` uses the current parent model at its next supported thinking level, or the same level if there is no higher supported level. This is the default.

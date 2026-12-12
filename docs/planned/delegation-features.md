@@ -13,6 +13,17 @@ This plan adds six features to `delegate_tasks` and one configuration key to swi
 
 Build order: features, structured results, task dependencies, artifact handoff, worktree isolation, redundant reviews. Each step ends with `npm test`, `npm run typecheck`, a README update, and `npm version`.
 
+## Status
+
+| Step | Feature | Version | Notes |
+| --- | --- | --- | --- |
+| 1 | `features` flags for `nesting` and `advisor` | `0.22.0` | Done. See [Deviations](#deviations-in-step-1). |
+| 2 | Structured results | — | Not started. The other four flags are accepted and have no effect. |
+| 3 | Task dependencies | — | Not started. |
+| 4 | Artifact handoff | — | Not started. |
+| 5 | Worktree isolation with the pool | — | Not started. |
+| 6 | Redundant reviews | — | Not started. |
+
 ## Features
 
 Add a `features` object to the configuration. It is a root field, next to `profiles` and `modelSets`.
@@ -34,7 +45,7 @@ Add a `features` object to the configuration. It is a root field, next to `profi
 
 - Each key is a boolean. A non-boolean value is rejected when the configuration is decoded. An unknown key is ignored with a warning, the same as an unknown field elsewhere in the configuration.
 - Files are merged per key. A narrower scope can set `features.worktree` to `true` and inherit the other keys.
-- A disabled feature is absent: its tool parameters are removed from the tool schema, its prompt text is removed, and its tools are not registered. The model cannot see it.
+- A disabled feature is absent: its tool parameters are removed from the task schema, its tools are not available, and its prompt guidance does not describe it as available. The model cannot see it.
 - If the model still sends a disabled option or tool, the call fails with a message that names the flag, for example: `Replicas are disabled (features.replicas).`
 - The flags are a user control. No tool parameter can override a flag.
 
@@ -43,7 +54,7 @@ Add a `features` object to the configuration. It is a root field, next to `profi
 | Flag | Default | When off |
 | --- | --- | --- |
 | `nesting` | `true` | The maximum depth is 1. `delegate_tasks` is not in the subagent tool list, and a subagent call to it fails. |
-| `advisor` | `true` | `consult_advisor` is not registered for the parent or for subagents. The `/advisor` command is not registered. Advisor tiers are ignored during routing, and subagents cannot escalate. |
+| `advisor` | `true` | `consult_advisor` is not available to the parent or to subagents. The `/advisor` command refuses with a message. Advisor tiers are ignored during routing, and subagents cannot escalate. |
 | `structuredOutput` | `true` | `outputSchema` is removed from the task schema and rejected. |
 | `artifacts` | `true` | `inputs` is removed from the task schema and rejected. |
 | `worktree` | `false` | `isolation` is removed from the task schema and rejected. `delegate_apply` is not registered. |
@@ -63,8 +74,18 @@ These settings are removed. There is no compatibility path.
 1. In `extensions/config.ts`, add `features` to `DelegateConfig` and `ResolvedDelegateConfig`. Add `FEATURE_NAMES` and the defaults. Decode and merge the keys per scope.
 2. In `extensions/index.ts`, read the resolved flags when the session starts. Pass `nesting` to the depth check in place of the environment variable.
 3. In `extensions/advisor.ts`, register the command and the tool only when `advisor` is on. Skip advisor-tier resolution when it is off.
-4. Build the task schema and the tool registrations from the flags, so that disabled options are absent.
+4. Build the task schema and the tool registrations from the flags, so that disabled options are absent. Steps 2 to 6 add their parameters here.
 5. Tests in `tests/config.test.ts` (decode, merge, reject) and `tests/tool-schema.test.ts` (parameters present or absent per flag; rejection messages).
+
+### Deviations in step 1
+
+The extension registers its tools when pi loads it. The configuration is loaded later, at `session_start`. This caused three deviations in the parent process:
+
+- **Parent `consult_advisor`.** The tool is registered at load, as before. At `session_start`, the extension removes it from the active tools with `pi.setActiveTools` when `features.advisor` is off, and adds it back when the flag is on.
+- **`/advisor`.** The command stays registered. Its handler shows an error when `features.advisor` is off.
+- **Guidance.** The prompt guidelines of `delegate_tasks` are fixed at load. Their text names the two flags instead of changing with the flags.
+
+Worker processes get the flags from the parent before they load, so these deviations do not apply to them.
 
 ## Structured results
 
