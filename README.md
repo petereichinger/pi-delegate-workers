@@ -23,6 +23,7 @@ The parent agent decides what to delegate from normal prompts. Each subagent run
 - live widget with a goal and current activity for each subagent
 - progress text and current tool activity streamed from each subagent over RPC
 - per-subagent synthesis before returning results to the parent
+- optional per-task `outputSchema` for a validated JSON result
 - subagent token and cost usage added to the parent session totals
 - default subagent tools include `codemode` and `tool_search`, plus `consult_advisor` where eligible and `delegate_tasks` for depth-one subagents; depth-two subagents cannot delegate; optional per-task tool subsets
 
@@ -137,9 +138,10 @@ The `features` object switches options on or off. Each value is a boolean, and t
 | --- | --- | --- |
 | `nesting` | `true` | Subagents cannot delegate. `delegate_tasks` is not available to them. |
 | `advisor` | `true` | `consult_advisor` and `/advisor` are not available, and subagents get no advisor tiers. |
-| `structuredOutput`, `artifacts`, `worktree`, `replicas` | `true`, `true`, `false`, `false` | Reserved for planned task options. They have no effect in this version. |
+| `structuredOutput` | `true` | A task cannot use `outputSchema`. |
+| `artifacts`, `worktree`, `replicas` | `true`, `false`, `false` | Reserved for planned task options. They have no effect in this version. |
 
-A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
+A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. In the main session, the parameters of `delegate_tasks` are defined before the configuration is loaded, so a disabled task option can stay visible in the tool schema. The call is then rejected with the same message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
 
 A narrower scope can override one property while inheriting the rest:
 
@@ -196,6 +198,19 @@ A call can include multiple tasks:
 {
   "tasks": [
     { "task": "Locate the auth middleware", "role": "reviewer", "profile": "fast", "tools": ["read", "grep"] },
+    {
+      "task": "Review the config change",
+      "role": "reviewer",
+      "profile": "fast",
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "verdict": { "type": "string", "enum": ["approve", "request-changes"] },
+          "findings": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["verdict", "findings"]
+      }
+    },
     { "task": "Continue tracing token refresh failures", "role": "investigator", "profile": "balanced" },
     { "task": "Implement the migration we discussed", "role": "implementer", "profile": "deep" },
     {
@@ -226,6 +241,14 @@ The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out
 `timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the subagent is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 
 `tools` is an optional non-empty array of distinct tool names. It narrows the role's tool allowlist. Read-only roles have only Pi's built-in `read`, `grep`, `find`, and `ls` tools. They cannot run shell commands, load extensions or MCP tools, or delegate. This restricts what the agent can do; it is not an OS filesystem sandbox. An explicit `PI_DELEGATE_TOOLS` narrows this list further. Write roles use the normal `PI_DELEGATE_TOOLS` defaults and can use `grep`, `find`, or `ls` if those names are explicitly enabled.
+
+`outputSchema` is an optional JSON Schema for the result. The root must be `"type": "object"`. The schema can be at most 16 KiB as JSON and can nest at most 8 schema levels. With a schema, the synthesis pass asks the subagent for one JSON value that matches the schema instead of the fixed text report. The extension validates the value with TypeBox. If the value does not match, the subagent gets one repair prompt that lists the errors. The result then has these fields:
+
+- `data`: the parsed value, when it matches the schema.
+- `dataError`: the validation errors, when it does not match after the repair. The result text shows them as `structured_output_error`.
+- `output`: the synthesis text, which is the JSON for a matching result.
+
+Use `outputSchema` when the parent needs the result as data, for example a verdict, a list of findings, or a set of files. Leave it out for open-ended investigation, because a schema directs the subagent to the fields that the parent named in advance.
 
 The extension passes the resolved settings to the worker process. A fork uses `--session` with the private snapshot instead of `--no-session`. If no model is passed on the CLI, Pi can restore a forked conversation's last model.
 

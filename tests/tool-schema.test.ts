@@ -75,6 +75,23 @@ test("a disabled feature removes its tools and its command", () => {
   }, { advisor: false });
 });
 
+test("the task schema offers outputSchema only while structured output is on", () => {
+  const schemaFor = (features: Partial<typeof DEFAULT_FEATURES>) => {
+    let parameters: any;
+    withWorkerEnvironment(0, undefined, () => {
+      parameters = registered("delegate_tasks").tools.get("delegate_tasks").parameters;
+    }, features);
+    return parameters.properties.tasks.items.properties;
+  };
+  assert.ok(schemaFor({}).outputSchema);
+  assert.equal(schemaFor({ structuredOutput: false }).outputSchema, undefined);
+  const { outputSchema } = schemaFor({});
+  assert.equal(Check(outputSchema, { type: "object", properties: { ok: { type: "boolean" } } }), true);
+  assert.equal(Check(outputSchema, { type: "string" }), true);
+  assert.equal(Check(outputSchema, "schema"), false);
+  assert.equal(Check(outputSchema, [1]), false);
+});
+
 test("tool lists reject the tools of a disabled feature", () => {
   const context = { model: undefined } as any;
   withWorkerEnvironment(0, undefined, () => {

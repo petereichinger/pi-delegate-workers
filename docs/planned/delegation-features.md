@@ -18,8 +18,8 @@ Build order: features, structured results, task dependencies, artifact handoff, 
 | Step | Feature | Version | Notes |
 | --- | --- | --- | --- |
 | 1 | `features` flags for `nesting` and `advisor` | `0.22.0` | Done. See [Deviations](#deviations-in-step-1). |
-| 2 | Structured results | — | Not started. The other four flags are accepted and have no effect. |
-| 3 | Task dependencies | — | Not started. |
+| 2 | Structured results | `0.23.0` | Done. The result field is `data`, not `output`. See [Deviations](#deviations-in-step-1). |
+| 3 | Task dependencies | — | Not started. The flags `artifacts`, `worktree`, and `replicas` are accepted and have no effect. |
 | 4 | Artifact handoff | — | Not started. |
 | 5 | Worktree isolation with the pool | — | Not started. |
 | 6 | Redundant reviews | — | Not started. |
@@ -125,7 +125,7 @@ A task can require a JSON result that matches a schema.
 
 The extension validates with TypeBox (`Value.Check` and `Value.Errors` from `typebox/value`). TypeBox is already a peer dependency, so the plan adds no dependency. TypeBox accepts the plain JSON Schema that the model sends. The error messages from `Value.Errors` go into the repair prompt.
 
-Limits on the schema: 16 KiB of JSON and a nesting depth of 8. A schema above a limit is rejected at call time.
+Limits on the schema: 16 KiB of JSON and a nesting depth of 8. A schema above a limit is rejected at call time. The depth counts schema nodes. The `properties` and `items` containers do not add depth, so a schema with an array of objects uses 3 levels.
 
 ### Worker behavior
 
@@ -141,10 +141,10 @@ The investigation pass does not change.
 
 The result has these additional fields:
 
-- `output`: the parsed object, when valid.
-- `outputError`: the reason that the structured output is missing.
+- `data`: the parsed object, when valid.
+- `dataError`: the validation errors, when the object is not valid after the repair pass.
 
-The existing text result field stays. For a structured task, it contains the synthesis text as returned.
+The existing text result field `output` stays. For a structured task, it contains the synthesis text as returned. The result text shows `dataError` as `structured_output_error`.
 
 ### Limits
 
