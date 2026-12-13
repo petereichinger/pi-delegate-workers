@@ -70,6 +70,7 @@ import {
 } from "./artifacts.ts";
 import { captureWorkerHistory } from "./worker-history.ts";
 import {
+  decodeIsolation, type Isolation,
   checkTaskDependencies,
   checkTaskNames,
   describeDependencyFailure,
@@ -110,7 +111,7 @@ type RoutedTask = {
   replicas?: boolean;
   alternate?: DelegateProfileConfig & { modelSet: string };
   arbitrationTiers?: DelegateTierConfig[];
-  isolation?: "worktree";
+  isolation?: Isolation;
   task: string;
   timeoutMs?: number;
   tools?: string[];
@@ -385,9 +386,9 @@ export function routeTasks(
       if (!readOnly) throw new Error("Redundant reviews require the reviewer or investigator role.");
       if (getDepth() !== 0) throw new Error("Redundant reviews require a top-level task.");
     }
-    if (request.isolation !== undefined) {
-      if (request.isolation !== "worktree") throw new Error('isolation must be "worktree".');
-      if (readOnly) throw new Error("Worktree isolation requires the implementer or builder role.");
+    const isolation = decodeIsolation(request.isolation);
+    if (isolation) {
+      if (isolation === "worktree" && readOnly) throw new Error("Worktree isolation requires the implementer or builder role.");
       if (process.env.PI_DELEGATE_WORKTREE) throw new Error("Nested tasks inherit the isolated parent's worktree. Remove isolation.");
     }
     const inputs = request.inputs === undefined ? undefined : decodeInputs(request.inputs);
@@ -416,7 +417,7 @@ export function routeTasks(
     const routed: RoutedTask = {
       task: request.task,
       ...(request.label ? { label: request.label.trim() } : {}),
-      ...(request.isolation === "worktree" ? { isolation: "worktree" } : {}),
+      ...(isolation ? { isolation } : {}),
       role,
       ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       ...(tools === undefined ? {} : { tools }),
@@ -1116,6 +1117,8 @@ export async function scheduleTask(
     sessions?: WorkerSessions;
     dependencies?: string[];
     worktrees?: WorktreeSession;
+    owner?: string;
+    onChanges?: (changes?: WorktreeChanges) => void;
     onWorktreeBlocked?: () => void;
     inputs?: ArtifactInput[];
     jobResult?: JobLookup;
@@ -1151,6 +1154,7 @@ export async function scheduleTask(
   ]);
   let result: JobResult | undefined;
   let lease: WorktreeLease | undefined;
+  let borrowed: string | undefined;
   const worktrees = options.worktrees;
   try {
     const inputs = options.inputs ?? [];
@@ -1165,7 +1169,12 @@ export async function scheduleTask(
       updateWidget();
       options.onDependencyReady?.();
     }
-    if (task.isolation) {
+    if (options.owner) {
+      state.latestMessage = `Waiting for worktree of ${options.owner}`;
+      updateWidget();
+      borrowed = await worktrees!.borrow(id, signal);
+      state.latestMessage = "Waiting for an active slot";
+    } else if (task.isolation) {
       if (!worktrees) throw new Error("Worktree isolation requires a Git work tree.");
       lease = await worktrees.acquire(signal, () => {
         state.status = "preparing";
@@ -1195,7 +1204,7 @@ export async function scheduleTask(
       const artifacts = resolved && inputs.length ? buildArtifacts(inputs, resolved.sources) : undefined;
       const run = task.replicas ? runReviewGroup : runTask;
       const completed = await run(ctx, workers, task, id, {
-        ...options, coordinator, state, worktree: lease?.path, coordinatorEndpoint: coordinator.endpoint,
+        ...options, coordinator, state, worktree: borrowed ?? lease?.path, coordinatorEndpoint: coordinator.endpoint,
         dependencyNote: resolved?.note, artifactBlocks: artifacts?.blocks,
         workerDepth: options.depth ?? 1, workerToken: slot.token,
         features: options.features, signal: taskSignal,
@@ -1230,6 +1239,15 @@ export async function scheduleTask(
       usage: result?.usage ?? emptyUsage(),
     };
   } finally {
+    if (options.owner) {
+      try {
+        if (borrowed && WORKER_ROLE_POLICY[task.role].workspace === "write") {
+          options.onChanges?.(await describeChanges(borrowed).catch(() => undefined));
+        }
+      } finally {
+        worktrees!.unreserve(id);
+      }
+    }
     if (lease) await worktrees!.discard(lease);
     if (result && options.sessions) {
       for (const child of state.children ?? []) options.sessions.finish(workerView(child));
@@ -1261,6 +1279,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
   let worktrees: WorktreeSession | undefined;
   const workers = new Map<string, WorkerState>();
   const queued = new Map<string, WorkerState>();
+  const owners = new Map<string, string>();
   const recent = new Map<string, { result: JobResult; pendingCollection: boolean }>();
   const jobs = new Map<string, Promise<JobResult>>();
   const inbox = new WorkerInbox();
@@ -1450,6 +1469,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       await worktrees?.close();
       worktrees = undefined;
       recent.clear();
+      owners.clear();
       sessions.clear();
       widgetRefresh.cancel();
     }
@@ -1940,8 +1960,11 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       })),
     } : {}),
     ...(canIsolate() ? {
-      isolation: Type.Optional(Type.Literal("worktree", {
-        description: "Run an implementer or builder in a detached Git worktree at HEAD. Inspect the result, then use delegate_apply or delegate_cancel to release it.",
+      isolation: Type.Optional(Type.Union([
+        Type.Literal("worktree"),
+        Type.Object({ from: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
+      ], {
+        description: 'Use "worktree" for a new detached tree at HEAD (write roles only), or {from: task name or job ID} to wait for and share its isolated tree. Apply or release via the original owner after all users finish.',
       })),
     } : {}),
     task: Type.String({ description: "Focused task for one subagent" }),
@@ -2084,6 +2107,22 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         externalResults.set(id, result);
         return finished ? "finished" : "active";
       });
+      const plannedOwners = new Map<string, string>();
+      const indices = new Map(ids.map((id, index) => [id, index]));
+      function resolveOwner(id: string): string {
+        const index = indices.get(id);
+        if (index === undefined) {
+          const owner = owners.get(id);
+          if (!owner || (!jobs.has(owner) && !worktrees?.has(owner))) throw new Error(`Job ${id} has no retained worktree.`);
+          return owner;
+        }
+        const from = plans[index]!.from;
+        if (!from && tasks[index]!.isolation !== "worktree") throw new Error(`Job ${id} has no isolated worktree.`);
+        const owner = from ? resolveOwner(from) : id;
+        plannedOwners.set(id, owner);
+        return owner;
+      }
+      tasks.forEach((task, index) => { if (task.isolation) resolveOwner(ids[index]!); });
       nextWorkerId += tasks.length;
       const jobResult: JobLookup = (id) => externalResults.get(id) ?? jobs.get(id);
       if (inheritedEndpoint) slotYieldingTool = true;
@@ -2096,6 +2135,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           yielded = true;
           submissionSignal.throwIfAborted();
         }
+        worktrees?.reserve(plans.flatMap(({ from }, index) => from ? [{
+          id: ids[index]!, owner: plannedOwners.get(ids[index]!)!, access: WORKER_ROLE_POLICY[tasks[index]!.role].workspace,
+        }] : []));
+        for (const [id, owner] of plannedOwners) owners.set(id, owner);
         const queuedJobs = tasks.map(({ inputs: _inputs, ...task }, index) => {
           const id = ids[index]!;
           const done = scheduleTask(ctx, workers, queued, scheduler, task, id, {
@@ -2106,6 +2149,11 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
               : ctx.mode === "tui" ? sessions : undefined,
             jobResult,
             worktrees,
+            owner: plans[index]!.from ? owners.get(id) : undefined,
+            onChanges: (changes) => {
+              const original = recent.get(owners.get(id)!)?.result;
+              if (original) original.changes = changes;
+            },
             onWorktreeBlocked: notifyWorktreeWaiters,
             onDependencyReady: () => {
               const blocker = pauseBlocker();
@@ -2131,12 +2179,12 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
             if (!sessionSignal.aborted) {
               recent.set(id, { result, pendingCollection: background });
               if (result.worktree) notifyWorktreeWaiters();
-              if (recent.size > DELEGATE_JOB_HISTORY_LIMIT) {
-                const oldest = recent.keys().next();
-                if (!oldest.done) {
-                  recent.delete(oldest.value);
-                  if (worktrees?.has(oldest.value)) void worktrees.release(oldest.value);
-                }
+              while (recent.size > DELEGATE_JOB_HISTORY_LIMIT) {
+                const oldest = [...recent.keys()].find((key) => !worktrees?.reserved(key) && key !== id);
+                if (!oldest) break;
+                recent.delete(oldest);
+                owners.delete(oldest);
+                worktrees?.evict(oldest);
               }
             }
             if (background) {

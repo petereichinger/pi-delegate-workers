@@ -7,7 +7,17 @@ export function isTaskName(value: unknown): value is string {
 }
 export const MAX_DEPENDENCIES = 16;
 
+export type Isolation = "worktree" | { from: string };
+
+export function decodeIsolation(value: unknown): Isolation | undefined {
+  if (value === undefined || value === "worktree") return value;
+  if (value && typeof value === "object" && "from" in value && Object.keys(value).length === 1 &&
+      typeof value.from === "string" && value.from.trim()) return { from: value.from.trim() };
+  throw new Error('isolation must be "worktree" or { from: a job ID or task name }.');
+}
+
 export type TaskWithDependencies = {
+  isolation?: Isolation;
   name?: string;
   after?: string[];
   inputs?: ArtifactInput[];
@@ -57,7 +67,7 @@ export function resolveTaskDependencies(
   const nodes: Node[] = tasks.map((task, index) => ({ index, label: `tasks[${index}]`, edges: [] }));
   const resolved = tasks.map((task, index) => {
     const dependencies = new Set<string>();
-    function resolve(raw: string, field: "after" | "inputs"): string {
+    function resolve(raw: string, field: "after" | "inputs" | "isolation.from"): string {
       const reference = raw.trim();
       const sameCall = nameToIndex.get(reference);
       if (sameCall !== undefined) {
@@ -72,12 +82,13 @@ export function resolveTaskDependencies(
           `${nodes[index]!.label}.${field} references an unknown job or task name: ${reference}. A task name must be in the same call, and a job ID must belong to this session.`,
         );
       }
-      if (field === "after" || state === "active") dependencies.add(reference);
+      if (field !== "inputs" || state === "active") dependencies.add(reference);
       return reference;
     }
     for (const reference of task.after ?? []) resolve(reference, "after");
     const inputs = task.inputs?.map((input) => ({ ...input, id: resolve(input.id, "inputs") }));
-    return { dependencies: [...dependencies], inputs };
+    const from = typeof task.isolation === "object" ? resolve(task.isolation.from, "isolation.from") : undefined;
+    return { dependencies: [...dependencies], inputs, ...(from ? { from } : {}) };
   });
   detectCycles(nodes, tasks, ids);
   return resolved;

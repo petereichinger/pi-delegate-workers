@@ -543,6 +543,27 @@ async function isolatedRuntime(t: TestContext, release = true, setupCommand: str
 const isolated = { task: "write in isolation", role: "builder", isolation: "worktree" };
 const unix = { skip: process.platform === "win32", timeout: 20000 };
 
+test("a forward review chain uses one tree and applies through its original owner", unix, async (t) => {
+  const r = await isolatedRuntime(t);
+  const review = { role: "reviewer", task: "inspect", isolation: { from: "build" } };
+  await assert.rejects(r.execute({ tasks: [review, { ...isolated, name: "build", after: ["inspect"] }, { ...review, name: "inspect" }] }), /cycle/);
+  await assert.rejects(r.execute({ tasks: [review, { ...isolated, name: "build", isolation: undefined }] }), /no isolated/);
+  await assert.rejects(r.execute({ tasks: [{ ...review, isolation: { from: "" } }] }), /isolation must/);
+  await r.execute({ tasks: [{ ...review, name: "review" }, { ...isolated, name: "build" },
+    { ...isolated, isolation: { from: "review" } }] });
+  await r.wait();
+  for (const id of ["w1", "w2", "w3"]) assert.equal((await r.status(id)).details.jobs[0].status, "ok");
+  await assert.rejects(r.apply("w3"), /no retained/);
+  await r.execute({ tasks: [{ ...review, isolation: { from: "w3" } }] });
+  await assert.rejects(r.apply("w2"), /in use/);
+  await r.wait();
+  assert.ok(!existsSync(join(r.cwd, "rpc-events.jsonl")));
+  await r.apply("w2");
+  const events = readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").trim().split("\n");
+  assert.equal(new Set(events.map(line => JSON.parse(line).pid)).size, 4);
+  await assert.rejects(r.execute({ tasks: [{ ...review, isolation: { from: "w3" } }] }), /no retained/);
+});
+
 test("isolated jobs retain changes, unblock waits, and reuse slots on apply or cancel", unix, async (t) => {
   const r = await isolatedRuntime(t);
   await r.execute({ tasks: [isolated] });
@@ -610,6 +631,11 @@ test("cancelled, timed out and failed workers release their worktrees", unix, as
   assert.match(result, /status: error/);
   assert.doesNotMatch(result, /worktree:/);
   assert.ok(!existsSync(r.lock));
+  const follow = { ...isolated, isolation: { from: "failed" } };
+  await r.execute({ tasks: [{ ...isolated, name: "failed" }, follow, { ...follow, onFailure: "run" }] });
+  await r.wait();
+  assert.equal((await r.status("w5")).details.jobs[0].status, "skipped");
+  assert.match((await r.wait(["w6"])).content[0].text, /no retained worktree/);
 });
 
 test("eviction from the last 50 jobs releases the retained slot", unix, async (t) => {

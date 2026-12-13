@@ -334,7 +334,7 @@ Results list `inputs` as `{ id, chars }` entries, where `chars` is the content l
 
 ### Isolate write tasks in worktrees
 
-Enable `features.worktree` (off by default) and set `isolation: "worktree"` on an `implementer` or `builder` task. The parent CWD must be inside a Git worktree. Other roles cannot request isolation, and a worker already in an isolated worktree cannot request another; its nested jobs inherit that worktree.
+Enable `features.worktree` (off by default) and set `isolation: "worktree"` on an `implementer` or `builder` task. The parent CWD must be inside a Git worktree. Only write roles can create a worktree, and a worker already in an isolated worktree cannot request another; its nested jobs inherit that worktree.
 
 ```json
 {
@@ -343,6 +343,26 @@ Enable `features.worktree` (off by default) and set `isolation: "worktree"` on a
 ```
 
 Workers start at the repository root at the parent's committed `HEAD`. They do not see uncommitted parent edits. Leave worker changes uncommitted: `delegate_apply` uses the diff against the worker's `HEAD`. Worktrees isolate edits, not filesystem access.
+
+#### Continue in an existing worktree
+
+Any role can use `isolation: { "from": "build" }` to wait for a job and use its uncommitted files. Use a same-call name or an earlier direct job ID. Omit `isolation` to use the caller's directory instead.
+
+```json
+{
+  "tasks": [
+    { "name": "build", "task": "Implement the change", "role": "builder", "isolation": "worktree" },
+    { "name": "review", "task": "Review the modified files", "role": "reviewer", "isolation": { "from": "build" } },
+    { "task": "Fix review findings", "role": "builder", "isolation": { "from": "review" }, "inputs": [{ "id": "review" }] }
+  ]
+}
+```
+
+All three jobs use one slot. Setup runs once. Readers can run together; writers have exclusive access. Ready jobs queue in order. Use dependencies to specify which edits a reader should see. This is a live directory, not a snapshot. A failed or cancelled follow-up can leave partial edits. Normal dependency failure rules apply, but even `onFailure: "run"` cannot launch without a retained tree.
+
+Use the **original owner's ID** to inspect cumulative changes, apply, or release. All consumers, including waiting jobs, must finish or be cancelled first. Reserved owners are protected from history eviction. Avoid waiting for a second new worktree while reserving the last slot; cancel the waiting consumer to free its reservation if necessary.
+
+#### Pool settings
 
 The optional root `isolation` configuration object merges per field across scopes:
 
@@ -359,7 +379,7 @@ Pool sizes are integers, with `initialPoolSize >= 0`, `maxPoolSize >= 1`, and th
 
 Sessions share stable numbered slots in the pool. At session start, the extension recovers stale slots, removes eligible idle surplus, and pre-warms up to the shared minimum in the background. Jobs reuse free slots before growing the pool; when full, they remain queued with reason `no free worktree`. Preparing a slot does not consume an active worker slot. Preparation checks out the parent repository's launch commit, removes untracked files and `resetRemove` paths, and runs setup. Ignored files otherwise persist across jobs, so use `resetRemove` for caches or build output that must not leak.
 
-A successful isolated result includes `worktree` and `changes.files`, with each changed path, its status (`added`, `modified`, or `removed`), and changed line ranges. The slot stays locked for inspection and review. Failed, timed-out, and cancelled jobs release their slots immediately and do not return a worktree.
+A successful isolated result includes `worktree` and `changes.files`, with each changed path, its status (`added`, `modified`, or `removed`), and changed line ranges. The slot stays locked for inspection and review. Failed, timed-out, and cancelled creators release their slots immediately and do not return a worktree.
 
 If a queued job needs a slot and this session holds completed worktrees, `delegate_wait` can return early. Apply or release a completed job, then wait again.
 

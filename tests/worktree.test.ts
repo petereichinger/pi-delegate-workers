@@ -46,6 +46,38 @@ async function slots(dir: string): Promise<string[]> {
   return (await readdir(dir)).filter((name) => /^[1-9][0-9]*$/.test(name)).sort();
 }
 
+test("reservations pin trees, share reads, and queue writers before later readers", async (t) => {
+  const { cwd } = await fixture(t);
+  const session = new WorktreeSession(cwd, config(), assert.fail);
+  const lease = await session.acquire(live(), () => {}, () => {}, false);
+  session.retain("a", lease);
+  session.reserve(["r1", "r2", "w", "cancel", "r3"].map(id => ({
+    id, owner: "a", access: id === "w" ? "write" : "read",
+  })));
+  await assert.rejects(session.release("a"), /in use/);
+  await session.borrow("r1", live());
+  await session.borrow("r2", live());
+  const order: string[] = [];
+  const writer = session.borrow("w", live()).then(() => order.push("w"));
+  const controller = new AbortController();
+  const cancelled = session.borrow("cancel", controller.signal);
+  controller.abort();
+  await assert.rejects(cancelled, /abort/i);
+  session.unreserve("cancel");
+  const reader = session.borrow("r3", live()).then(() => order.push("r3"));
+  session.unreserve("r1");
+  await delay(1);
+  assert.deepEqual(order, []);
+  session.unreserve("r2");
+  await writer;
+  assert.deepEqual(order, ["w"]);
+  session.unreserve("w");
+  await reader;
+  session.unreserve("r3");
+  await session.release("a");
+  await session.close();
+});
+
 function shell(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
