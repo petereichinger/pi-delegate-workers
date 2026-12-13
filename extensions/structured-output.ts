@@ -81,15 +81,19 @@ function balancedObject(text: string): string | undefined {
   return undefined;
 }
 
-export function extractJson(text: string): unknown {
+export function findJson(text: string): { value: unknown; source: string } | undefined {
   const trimmed = text.trim();
+  const plain = parseCandidate(trimmed);
+  if (plain !== undefined) return { value: plain, source: trimmed };
   const fenced = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)```/i);
-  for (const candidate of [trimmed, fenced?.[1], balancedObject(trimmed)]) {
-    if (candidate === undefined) continue;
-    const value = parseCandidate(candidate);
-    if (value !== undefined) return value;
+  if (fenced) {
+    const value = parseCandidate(fenced[1]!);
+    if (value !== undefined) return { value, source: fenced[0] };
   }
-  return undefined;
+  const source = balancedObject(trimmed);
+  if (!source) return undefined;
+  const value = parseCandidate(source);
+  return value === undefined ? undefined : { value, source };
 }
 
 export function validateOutput(schema: OutputSchema, value: unknown): StructuredAttempt {
@@ -100,7 +104,7 @@ export function validateOutput(schema: OutputSchema, value: unknown): Structured
 }
 
 export function judgeOutput(schema: OutputSchema, text: string): StructuredAttempt {
-  const value = extractJson(text);
+  const value = findJson(text)?.value;
   if (value === undefined) return { ok: false, errors: ["the answer contains no JSON value"] };
   return validateOutput(schema, value);
 }

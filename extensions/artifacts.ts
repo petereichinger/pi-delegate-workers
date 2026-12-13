@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { findJson } from "./structured-output.ts";
+
 export const MAX_INPUTS = 5;
 export const MIN_INPUT_CHARS = 200;
 export const MAX_INPUT_CHARS = 32_000;
@@ -6,7 +9,7 @@ const TOTAL_INPUT_CHARS = 48_000;
 const MARKER = "[truncated]";
 
 export type ArtifactInput = { id: string; maxChars?: number };
-type ArtifactSource = { task: string; output: string; data?: unknown };
+type ArtifactSource = { task: string; output: string; data?: unknown; dataError?: string };
 export type ArtifactUsage = { inputs?: { id: string; chars: number }[]; omittedInputs?: string[] };
 
 export function decodeInputs(value: unknown): ArtifactInput[] {
@@ -26,6 +29,16 @@ export function decodeInputs(value: unknown): ArtifactInput[] {
   });
 }
 
+function artifactContent({ output, data, dataError }: ArtifactSource): string {
+  if (dataError !== undefined) return `structured_output_error: ${dataError}\n${output}`;
+  if (data === undefined) return output;
+  const json = JSON.stringify(data);
+  if (output === json) return json;
+  const match = findJson(output);
+  const extra = match && isDeepStrictEqual(match.value, data) ? output.replace(match.source, "").trim() : output;
+  return extra ? `${json}\n${extra}` : json;
+}
+
 export function buildArtifacts(inputs: ArtifactInput[], sources: ReadonlyMap<string, ArtifactSource>) {
   const blocks: string[] = [];
   const used: { id: string; chars: number }[] = [];
@@ -38,7 +51,7 @@ export function buildArtifacts(inputs: ArtifactInput[], sources: ReadonlyMap<str
       continue;
     }
     const limit = Math.min(maxChars, remaining);
-    let text = source.data === undefined ? source.output : `${JSON.stringify(source.data)}\n${source.output}`;
+    let text = artifactContent(source);
     if (text.length > limit) {
       if (limit < MARKER.length) {
         omitted.push(id);
@@ -46,7 +59,12 @@ export function buildArtifacts(inputs: ArtifactInput[], sources: ReadonlyMap<str
       }
       text = text.slice(0, limit - MARKER.length) + MARKER;
     }
-    blocks.push(`Result of job ${id} (task: ${source.task}):\n${text}`);
+    blocks.push([
+      `Result of job ${id}:`,
+      `Source task: ${JSON.stringify(source.task)}`,
+      source.dataError === undefined ? "Result:" : "Result (failed schema validation):",
+      text,
+    ].join("\n"));
     used.push({ id, chars: text.length });
     remaining -= text.length;
   }

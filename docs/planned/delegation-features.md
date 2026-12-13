@@ -20,7 +20,7 @@ Build order: features, structured results, task dependencies, artifact handoff, 
 | 1 | `features` flags for `nesting` and `advisor` | `0.22.0` | Done. See [Deviations](#deviations-in-step-1). |
 | 2 | Structured results | `0.23.0` | Done. The result field is `data`, not `output`. See [Deviations](#deviations-in-step-1). |
 | 3 | Task dependencies | `0.24.0` | Done. |
-| 4 | Artifact handoff | `0.25.0` | Done. Only `worktree` and `replicas` remain reserved. |
+| 4 | Artifact handoff | `0.25.0` | Done. See [live tests and 0.25.1 fixes](artifact-labels.md). Only `worktree` and `replicas` remain reserved. |
 | 5 | Worktree isolation with the pool | — | Not started. |
 | 6 | Redundant reviews | — | Not started. |
 
@@ -243,11 +243,13 @@ A task can use the result of another job as input. The text goes directly from o
 - At launch, the extension adds one block per input after the shared context:
 
   ```
-  Result of job w2 (task: Find the cause of the token refresh failure):
+  Result of job w2:
+  Source task: "Find the cause of the token refresh failure"
+  Result:
   <text>
   ```
 
-- The text is the job's text result. If the job has a structured output, the block contains the JSON of that output first, then the text result if characters remain.
+- The result contains validated JSON once, followed by any distinct synthesis text. If validation fails, the result label indicates failure and `structured_output_error` precedes the raw answer.
 - Content above `maxChars` is cut and ends with `[truncated]`; the marker counts toward `maxChars`.
 - The total input content is capped at 48,000 characters. If necessary, the last included input is clipped to fit; later inputs are omitted and listed by ID in `omittedInputs`.
 

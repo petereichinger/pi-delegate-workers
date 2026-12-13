@@ -291,7 +291,11 @@ Set `inputs` to pass completed job results directly into a task. Each entry has 
 
 References can name a task in the same call or an active or recent job ID from this session. Unknown references and cycles (including cycles combining `after` and `inputs`) reject the batch. An unfinished input is a dependency and waits just like `after`; if it fails, `onFailure` applies. A finished failed result is still supplied as data, and does not itself make the task fail.
 
-At launch, each input is added after shared context. Its content is the structured output JSON first, when present, then the text result. Content over `maxChars` is truncated and ends with `[truncated]`; the marker counts toward the limit. Total input content is capped at 48,000 characters; if needed, the final included input is clipped to fit, and later inputs are omitted.
+At launch, each input appears after shared context. The source task is a quoted JSON string, separate from the result. Validated JSON appears once, before any distinct synthesis text.
+
+If schema validation still fails after repair, the job can finish with `status: ok`. The input labels the result as failed validation and includes `structured_output_error` before the raw answer. Do not treat this answer as validated data. This does not trigger `onFailure`.
+
+Content over `maxChars` ends with `[truncated]`. The error line and truncation marker count toward the limit; the task and labels do not. Total input content is capped at 48,000 characters. The last included input is clipped to fit if necessary, and later inputs are omitted.
 
 Results list `inputs` as `{ id, chars }` entries, where `chars` is the content length used, and `omittedInputs` as the IDs omitted by the total cap. Set `features.artifacts` to `false` to disable this option.
 
@@ -345,6 +349,14 @@ By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }
 With `until: "any"` or `"event"`, the result lists pending jobs in `pendingIds` and lists paused, blocked, or dependency-waiting jobs that it did not wait for in `skippedIds`. This does not change those jobs' state. With `until: "all"`, omit `ids` to wait for the full runnable pipeline. Explicitly selecting a job that is paused, blocked, or still waiting for dependencies is an error. If a selected job becomes blocked by a pause during the wait, the wait returns an error without collecting results.
 
 Finished results are available by ID for the last 50 jobs in the session. The tool returns full results, including failures, cancellations, and timeouts. Cancelling only the wait does not cancel the jobs. Aborting the parent run also cancels its jobs.
+
+## Tests
+
+Run `npm test` and `npm run typecheck` for local checks. Neither starts real agents.
+
+Run **`npm run test:live`** manually from the checkout to test artifact handoff with real read-only workers. This uses model credits. It requires an authenticated `pi` on PATH (or `PI_DELEGATE_PI_BIN`). Workers use the Pi default model unless you set `PI_DELEGATE_LIVE_MODEL` to a `provider/model` ID. The suite uses the local scheduler and formatter, not a globally installed copy of this extension.
+
+One producer returns valid JSON, one gets an impossible schema, and one intentionally times out. A consumer must see one JSON copy, report the validation error, and distinguish the timed-out task from its result. The timeout and failed validation are expected; failed assertions are not.
 
 ## Environment settings
 

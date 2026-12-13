@@ -5,7 +5,7 @@ import {
   buildRepairPrompt,
   buildStructuredSummaryPrompt,
   decodeOutputSchema,
-  extractJson,
+  findJson,
   judgeOutput,
   MAX_OUTPUT_SCHEMA_CHARS,
 } from "../extensions/structured-output.ts";
@@ -47,12 +47,12 @@ test("a task schema must be a bounded object schema", () => {
 });
 
 test("JSON extraction accepts plain text, a fenced block, and an embedded object", () => {
-  assert.deepEqual(extractJson('  {"a":1}  '), { a: 1 });
-  assert.deepEqual(extractJson('Here it is:\n```json\n{"a":1}\n```\nDone.'), { a: 1 });
-  assert.deepEqual(extractJson('The verdict is {"a":{"b":"}\\""},"c":[1,2]} as requested.'), { a: { b: '}"' }, c: [1, 2] });
-  assert.equal(extractJson("no JSON here"), undefined);
-  assert.equal(extractJson("{not JSON}"), undefined);
-  assert.equal(extractJson('{"unterminated": '), undefined);
+  assert.deepEqual(findJson('  {"a":1}  ')?.value, { a: 1 });
+  assert.deepEqual(findJson('Here it is:\n```json\n{"a":1}\n```\nDone.')?.value, { a: 1 });
+  assert.deepEqual(findJson('The verdict is {"a":{"b":"}\\""},"c":[1,2]} as requested.')?.value, { a: { b: '}"' }, c: [1, 2] });
+  assert.equal(findJson("no JSON here"), undefined);
+  assert.equal(findJson("{not JSON}"), undefined);
+  assert.equal(findJson('{"unterminated": '), undefined);
 });
 
 test("validation reports the path and the reason of each error", () => {
