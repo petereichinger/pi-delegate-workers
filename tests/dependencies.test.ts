@@ -1,20 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { activeJobStatus, scheduleTask } from "../extensions/index.ts";
-import type { WorkerCoordinator } from "../extensions/coordinator.ts";
-import { emptyUsage } from "../extensions/rpc-worker.ts";
+import { activeJobStatus } from "../extensions/index.ts";
+import { harness, task } from "./scheduler-harness.ts";
 import {
   checkTaskDependencies,
   checkTaskNames,
   describeDependencyFailure,
   resolveTaskDependencies,
 } from "../extensions/task-dependencies.ts";
-import { createRpcUiDialogQueue } from "../extensions/ui-dialog-queue.ts";
-
-type Task = { task: string; profile: "balanced"; role: "builder"; modelSetSource: "none"; name?: string; after?: string[]; onFailure?: "skip" | "run" };
-const task = (extra: Record<string, unknown> = {}): Task => ({
-  task: "job", profile: "balanced", role: "builder", modelSetSource: "none", ...extra,
-});
 
 test("task names and dependency fields are validated before routing", () => {
   assert.doesNotThrow(() => checkTaskNames([{ name: "fix" }, { name: "review-2" }, {}]));
@@ -35,24 +28,24 @@ test("references resolve to task names of the same call and to job IDs of the se
   const resolved = resolveTaskDependencies(
     [task({ name: "find", after: ["w9"] }), task({ name: "fix", after: ["find", "w9", "find"] }), task()],
     ids,
-    (id) => id === "w9",
+    (id) => id === "w9" ? "finished" : undefined,
   );
-  assert.deepEqual(resolved, [["w9"], ["w1", "w9"], undefined]);
+  assert.deepEqual(resolved.map((task) => task.dependencies), [["w9"], ["w1", "w9"], []]);
   assert.throws(
-    () => resolveTaskDependencies([task({ name: "fix" }), task({ after: ["missing"] })], ids, () => false),
+    () => resolveTaskDependencies([task({ name: "fix" }), task({ after: ["missing"] })], ids, () => undefined),
     /tasks\[1\]\.after references an unknown job or task name: missing/,
   );
-  assert.throws(() => resolveTaskDependencies([task({ name: "self", after: ["self"] })], ["w1"], () => false), /cycle: self -> self/);
-  assert.throws(() => resolveTaskDependencies([task({ after: ["w1"] })], ["w1"], () => false), /unknown job or task name/);
+  assert.throws(() => resolveTaskDependencies([task({ name: "self", after: ["self"] })], ["w1"], () => undefined), /cycle: self -> self/);
+  assert.throws(() => resolveTaskDependencies([task({ after: ["w1"] })], ["w1"], () => undefined), /unknown job or task name/);
   assert.throws(
     () => resolveTaskDependencies(
       [task({ name: "a", after: ["c"] }), task({ name: "b", after: ["a"] }), task({ name: "c", after: ["b"] })],
       ids,
-      () => false,
+      () => undefined,
     ),
     /cycle: a -> c -> b -> a/,
   );
-  assert.doesNotThrow(() => resolveTaskDependencies([task({ name: "first", after: ["later"] }), task({ name: "later" })], ids, () => false));
+  assert.doesNotThrow(() => resolveTaskDependencies([task({ name: "first", after: ["later"] }), task({ name: "later" })], ids, () => undefined));
 });
 
 test("a dependency failure is described by the first line of its output", () => {
@@ -62,56 +55,6 @@ test("a dependency failure is described by the first line of its output", () => 
   );
   assert.equal(describeDependencyFailure({ id: "w2", output: "  " }), "Job w2 ended with: no output");
 });
-
-type JobState = Parameters<typeof activeJobStatus>[0];
-
-function harness() {
-  const ctx = {
-    cwd: process.cwd(),
-    ui: { theme: { fg: (_color: string, text: string) => text }, setWidget: () => undefined },
-  } as any;
-  const workers = new Map<string, JobState>();
-  const queued = new Map<string, JobState>();
-  const acquisitions: string[] = [];
-  const prompts: string[] = [];
-  let running = 0;
-  const coordinator = {
-    endpoint: "test",
-    acquire: async (signal: AbortSignal) => {
-      acquisitions.push("acquire");
-      running++;
-      return { signal, token: "token", release: () => { running--; } };
-    },
-    close: async () => undefined,
-  } as unknown as WorkerCoordinator;
-  const results = new Map<string, Promise<any>>();
-  let releaseFirst: () => void = () => undefined;
-  const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
-  const createWorker = (fail: boolean, gated: boolean) => (() => ({
-    prompt: async (message: string) => {
-      prompts.push(`${fail ? "!" : ""}${message}`);
-      if (gated) await firstGate;
-      if (fail) throw new Error("worker crashed");
-      return { text: "answer" };
-    },
-    getUsage: emptyUsage,
-    abort: () => undefined,
-    dispose: () => undefined,
-  })) as any;
-  const launch = (id: string, extra: Record<string, unknown>, options: { fail?: boolean; gated?: boolean; dependencies?: string[]; signal?: AbortSignal } = {}) => {
-    const { fail = false, gated = false, ...rest } = options;
-    const done = scheduleTask(ctx, workers, queued, coordinator, task(extra), id, {
-      uiDialogQueue: createRpcUiDialogQueue(),
-      reportInputStatus: () => undefined,
-      createWorker: createWorker(fail, gated),
-      jobResult: (jobId: string) => results.get(jobId),
-      ...rest,
-    });
-    results.set(id, done);
-    return done;
-  };
-  return { workers, queued, acquisitions, prompts, running: () => running, launch, release: () => releaseFirst() };
-}
 
 test("a job with dependencies waits without a slot and runs after they succeed", async () => {
   const h = harness();

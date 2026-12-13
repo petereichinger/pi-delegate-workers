@@ -92,6 +92,24 @@ test("the task schema offers outputSchema only while structured output is on", (
   assert.equal(Check(outputSchema, [1]), false);
 });
 
+test("artifacts controls the inputs schema and task validation", () => {
+  withWorkerEnvironment(0, undefined, () => {
+    const { inputs } = registered("delegate_tasks").tools.get("delegate_tasks").parameters.properties.tasks.items.properties;
+    assert.ok(Check(inputs, [{ id: "find" }, { id: "w2", maxChars: 200 }]));
+    for (const invalid of [[{}], [{ id: "find", maxChars: 199 }], Array(6).fill({ id: "w2" })]) {
+      assert.equal(Check(inputs, invalid), false);
+    }
+  });
+  withWorkerEnvironment(0, undefined, () => {
+    const tool = registered("delegate_tasks").tools.get("delegate_tasks");
+    assert.equal(tool.parameters.properties.tasks.items.properties.inputs, undefined);
+    assert.throws(
+      () => routeTasks({} as any, [{ task: "review", role: "reviewer", inputs: [{ id: "w2" }] }], config),
+      /inputs is disabled \(features\.artifacts\)/,
+    );
+  }, { artifacts: false });
+});
+
 test("tool lists reject the tools of a disabled feature", () => {
   const context = { model: undefined } as any;
   withWorkerEnvironment(0, undefined, () => {

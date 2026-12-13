@@ -19,8 +19,8 @@ Build order: features, structured results, task dependencies, artifact handoff, 
 | --- | --- | --- | --- |
 | 1 | `features` flags for `nesting` and `advisor` | `0.22.0` | Done. See [Deviations](#deviations-in-step-1). |
 | 2 | Structured results | `0.23.0` | Done. The result field is `data`, not `output`. See [Deviations](#deviations-in-step-1). |
-| 3 | Task dependencies | `0.24.0` | Done. The flags `artifacts`, `worktree`, and `replicas` are accepted and have no effect. |
-| 4 | Artifact handoff | — | Not started. |
+| 3 | Task dependencies | `0.24.0` | Done. |
+| 4 | Artifact handoff | `0.25.0` | Done. Only `worktree` and `replicas` remain reserved. |
 | 5 | Worktree isolation with the pool | — | Not started. |
 | 6 | Redundant reviews | — | Not started. |
 
@@ -220,7 +220,12 @@ A task can use the result of another job as input. The text goes directly from o
 ```json
 {
   "tasks": [{
-    "task": "Write tests for the cause that job w2 found",
+    "name": "find",
+    "task": "Check the cause that job w2 found",
+    "role": "reviewer",
+    "inputs": [{ "id": "w2" }]
+  }, {
+    "task": "Write regression tests based on both findings",
     "role": "builder",
     "profile": "balanced",
     "inputs": [{ "id": "w2" }, { "id": "find", "maxChars": 2000 }]
@@ -231,7 +236,7 @@ A task can use the result of another job as input. The text goes directly from o
 ### Input
 
 - `inputs`: an array of at most 5 entries. An entry has a required `id` (a reference in the same form as `after`: a `name` from the same call or the job ID of an earlier call) and an optional `maxChars` (200 to 32,000; default 8,000).
-- A referenced job that is not finished yet is treated as a dependency. The job waits for it.
+- A referenced job that is not finished yet is treated as a dependency and waits using the existing dependency scheduler. Its failure follows `onFailure`. Finished results, including failed results, are passed as data.
 
 ### Behavior
 
@@ -243,12 +248,12 @@ A task can use the result of another job as input. The text goes directly from o
   ```
 
 - The text is the job's text result. If the job has a structured output, the block contains the JSON of that output first, then the text result if characters remain.
-- Text above `maxChars` is cut and ends with the marker `[truncated]`.
-- The total of all inputs is capped at 48,000 characters. Inputs beyond the cap are omitted and listed in the result as `omittedInputs`.
+- Content above `maxChars` is cut and ends with `[truncated]`; the marker counts toward `maxChars`.
+- The total input content is capped at 48,000 characters. If necessary, the last included input is clipped to fit; later inputs are omitted and listed by ID in `omittedInputs`.
 
 ### Result
 
-The result lists `inputs` with the job ID and the number of characters that were used for each.
+The result lists `inputs` as `{ id, chars }` entries (job ID and content character count) and `omittedInputs` as string job IDs.
 
 ### Tests
 

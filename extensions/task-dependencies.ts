@@ -1,3 +1,5 @@
+import type { ArtifactInput } from "./artifacts.ts";
+
 export const TASK_NAME_PATTERN = /^(?!w\d+$)[a-z][a-z0-9-]{0,31}$/;
 
 export function isTaskName(value: unknown): value is string {
@@ -8,6 +10,7 @@ export const MAX_DEPENDENCIES = 16;
 export type TaskWithDependencies = {
   name?: string;
   after?: string[];
+  inputs?: ArtifactInput[];
   onFailure?: "skip" | "run";
 };
 
@@ -42,38 +45,39 @@ export function checkTaskNames(tasks: Array<{ name?: unknown }>): void {
 
 type Node = { index: number; label: string; edges: number[] };
 
-/**
- * Resolves the `after` references of each task to job IDs. A reference is a task `name` of the
- * same call or the ID of an earlier job of this session.
- */
 export function resolveTaskDependencies(
   tasks: TaskWithDependencies[],
   ids: string[],
-  knownJob: (id: string) => boolean,
-): Array<string[] | undefined> {
+  jobState: (id: string) => "active" | "finished" | undefined,
+) {
   const nameToIndex = new Map<string, number>();
   tasks.forEach((task, index) => {
     if (task.name !== undefined) nameToIndex.set(task.name, index);
   });
   const nodes: Node[] = tasks.map((task, index) => ({ index, label: `tasks[${index}]`, edges: [] }));
   const resolved = tasks.map((task, index) => {
-    if (task.after === undefined) return undefined;
-    const jobIds: string[] = [];
-    for (const raw of task.after) {
+    const dependencies = new Set<string>();
+    function resolve(raw: string, field: "after" | "inputs"): string {
       const reference = raw.trim();
       const sameCall = nameToIndex.get(reference);
       if (sameCall !== undefined) {
-        if (!nodes[index]!.edges.includes(sameCall)) nodes[index]!.edges.push(sameCall);
-        if (!jobIds.includes(ids[sameCall]!)) jobIds.push(ids[sameCall]!);
-      } else if (knownJob(reference)) {
-        if (!jobIds.includes(reference)) jobIds.push(reference);
-      } else {
+        nodes[index]!.edges.push(sameCall);
+        const id = ids[sameCall]!;
+        dependencies.add(id);
+        return id;
+      }
+      const state = jobState(reference);
+      if (!state) {
         throw new Error(
-          `${nodes[index]!.label}.after references an unknown job or task name: ${reference}. A task name must be in the same call, and a job ID must belong to this session.`,
+          `${nodes[index]!.label}.${field} references an unknown job or task name: ${reference}. A task name must be in the same call, and a job ID must belong to this session.`,
         );
       }
+      if (field === "after" || state === "active") dependencies.add(reference);
+      return reference;
     }
-    return jobIds;
+    for (const reference of task.after ?? []) resolve(reference, "after");
+    const inputs = task.inputs?.map((input) => ({ ...input, id: resolve(input.id, "inputs") }));
+    return { dependencies: [...dependencies], inputs };
   });
   detectCycles(nodes, tasks, ids);
   return resolved;

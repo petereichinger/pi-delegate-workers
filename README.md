@@ -139,7 +139,8 @@ The `features` object switches options on or off. Each value is a boolean, and t
 | `nesting` | `true` | Subagents cannot delegate. `delegate_tasks` is not available to them. |
 | `advisor` | `true` | `consult_advisor` and `/advisor` are not available, and subagents get no advisor tiers. |
 | `structuredOutput` | `true` | A task cannot use `outputSchema`. |
-| `artifacts`, `worktree`, `replicas` | `true`, `false`, `false` | Reserved for planned task options. They have no effect in this version. |
+| `artifacts` | `true` | A task cannot use `inputs`. |
+| `worktree`, `replicas` | `false`, `false` | Reserved for planned task options. They have no effect in this version. |
 
 A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. In the main session, the parameters of `delegate_tasks` are defined before the configuration is loaded, so a disabled task option can stay visible in the tool schema. The call is then rejected with the same message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
 
@@ -274,6 +275,25 @@ Give a task a `name` and refer to it in another task's `after` list. Names are u
 `after` accepts up to 16 references: names from this call (in any order) or active and recent direct job IDs from earlier calls in the same session. Unknown references and cycles reject the batch before any job starts. `after` controls when jobs start; it does not pass their results to the next task.
 
 A dependent job waits without taking a worker slot or starting its deadline. By default, it ends as `skipped` if any dependency fails, times out, is cancelled, or is skipped. Set `onFailure: "run"` to run it anyway, with a short note about the failures. `delegate_status` shows `waiting` and the dependency IDs; `delegate_cancel` can cancel a waiting job.
+
+### Pass job results as inputs
+
+Set `inputs` to pass completed job results directly into a task. Each entry has an `id` reference in the same form as `after` and optional `maxChars` (200–32,000; default 8,000). Up to five inputs are allowed.
+
+```json
+{
+  "tasks": [
+    { "name": "find", "task": "Find the cause of the token refresh failure", "role": "investigator" },
+    { "task": "Write a regression test", "role": "builder", "inputs": [{ "id": "find", "maxChars": 2000 }] }
+  ]
+}
+```
+
+References can name a task in the same call or an active or recent job ID from this session. Unknown references and cycles (including cycles combining `after` and `inputs`) reject the batch. An unfinished input is a dependency and waits just like `after`; if it fails, `onFailure` applies. A finished failed result is still supplied as data, and does not itself make the task fail.
+
+At launch, each input is added after shared context. Its content is the structured output JSON first, when present, then the text result. Content over `maxChars` is truncated and ends with `[truncated]`; the marker counts toward the limit. Total input content is capped at 48,000 characters; if needed, the final included input is clipped to fit, and later inputs are omitted.
+
+Results list `inputs` as `{ id, chars }` entries, where `chars` is the content length used, and `omittedInputs` as the IDs omitted by the total cap. Set `features.artifacts` to `false` to disable this option.
 
 ### Consult an advisor
 
