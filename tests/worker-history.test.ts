@@ -75,10 +75,14 @@ test("launches each fork from a private file and removes it when the worker clos
   for (let index = 0; index < 2; index++) {
     const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
     createRpcWorker({
-      cwd: process.cwd(), tools: ["read"], history: [userMessage("parent context")],
-      spawnWorker(_bin, args) {
+      cwd: "/isolated", worktree: "/isolated", coordinatorEndpoint: "test",
+      tools: ["read"], history: [userMessage("parent context")],
+      spawnWorker(_bin, args, options) {
+        assert.equal(options.cwd, "/isolated");
+        assert.equal(options.env?.PI_DELEGATE_WORKTREE, "/isolated");
         const sessionFile = args[args.indexOf("--session") + 1]!;
         assert(!args.includes("--no-session"));
+        assert.equal(SessionManager.open(sessionFile).getCwd(), "/isolated");
         assert(!path.has(sessionFile));
         path.add(sessionFile);
         assert.deepEqual(SessionManager.open(sessionFile).buildSessionContext().messages, [userMessage("parent context")]);

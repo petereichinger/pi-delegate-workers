@@ -3,7 +3,7 @@ import test from "node:test";
 import { Check } from "typebox/value";
 import delegateWorkersExtension, { routeTasks } from "../extensions/index.ts";
 import { ADVISOR_TOOL } from "../extensions/advisor.ts";
-import { DEFAULT_FEATURES, FEATURES_ENV, type ResolvedDelegateConfig } from "../extensions/config.ts";
+import { DEFAULT_ISOLATION, DEFAULT_FEATURES, FEATURES_ENV, type ResolvedDelegateConfig } from "../extensions/config.ts";
 
 const config: ResolvedDelegateConfig = {
   version: 1,
@@ -12,6 +12,7 @@ const config: ResolvedDelegateConfig = {
   modelSets: {},
   parentModelRoutes: [],
   features: { ...DEFAULT_FEATURES },
+  isolation: { ...DEFAULT_ISOLATION, resetRemove: [] },
 };
 
 export function withEnvironment(values: Record<string, string | undefined>, run: () => void) {
@@ -90,6 +91,32 @@ test("the task schema offers outputSchema only while structured output is on", (
   assert.equal(Check(outputSchema, { type: "string" }), true);
   assert.equal(Check(outputSchema, "schema"), false);
   assert.equal(Check(outputSchema, [1]), false);
+});
+
+test("worktree gates the task schema, apply tool, and write roles", () => {
+  const request = { task: "change", role: "builder" as const, isolation: "worktree" };
+  const ctx = {} as any;
+  withWorkerEnvironment(0, undefined, () => {
+    const { tools } = registered("delegate_tasks");
+    assert.equal(tools.has("delegate_apply"), false);
+    assert.equal(tools.get("delegate_tasks").parameters.properties.tasks.items.properties.isolation, undefined);
+    assert.throws(() => routeTasks(ctx, [request], config), /isolation is disabled/);
+  });
+  withWorkerEnvironment(0, undefined, () => {
+    const { tools } = registered("delegate_tasks", "delegate_apply");
+    const schema = tools.get("delegate_tasks").parameters;
+    assert.ok(Check(schema, { tasks: [request] }));
+    assert.ok(!Check(schema, { tasks: [{ ...request, isolation: "other" }] }));
+    assert.equal(routeTasks(ctx, [request], config)[0]?.isolation, "worktree");
+    for (const role of ["reviewer", "investigator"] as const) {
+      assert.throws(() => routeTasks(ctx, [{ ...request, role }], config), /implementer or builder/);
+    }
+    withEnvironment({ PI_DELEGATE_WORKTREE: "/pool/1", PI_DELEGATE_WORKER_DEPTH: "1" }, () => {
+      assert.throws(() => routeTasks(ctx, [request], config), /inherit/);
+      assert.equal(registeredTool().parameters.properties.tasks.items.properties.isolation, undefined);
+      assert.doesNotThrow(() => routeTasks(ctx, [{ ...request, isolation: undefined }], config));
+    });
+  }, { worktree: true });
 });
 
 test("artifacts controls the inputs schema and task validation", () => {

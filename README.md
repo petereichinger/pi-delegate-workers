@@ -140,7 +140,8 @@ The `features` object switches options on or off. Each value is a boolean, and t
 | `advisor` | `true` | `consult_advisor` and `/advisor` are not available, and subagents get no advisor tiers. |
 | `structuredOutput` | `true` | A task cannot use `outputSchema`. |
 | `artifacts` | `true` | A task cannot use `inputs`. |
-| `worktree`, `replicas` | `false`, `false` | Reserved for planned task options. They have no effect in this version. |
+| `worktree` | `false` | A task cannot use `isolation`; `delegate_apply` is not available. |
+| `replicas` | `false` | Reserved for a planned task option. |
 
 A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. In the main session, the parameters of `delegate_tasks` are defined before the configuration is loaded, so a disabled task option can stay visible in the tool schema. The call is then rejected with the same message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
 
@@ -299,6 +300,45 @@ Content over `maxChars` ends with `[truncated]`. The error line and truncation m
 
 Results list `inputs` as `{ id, chars }` entries, where `chars` is the content length used, and `omittedInputs` as the IDs omitted by the total cap. Set `features.artifacts` to `false` to disable this option.
 
+### Isolate write tasks in worktrees
+
+Enable `features.worktree` (off by default) and set `isolation: "worktree"` on an `implementer` or `builder` task. The parent CWD must be inside a Git worktree. Other roles cannot request isolation, and a worker already in an isolated worktree cannot request another; its nested jobs inherit that worktree.
+
+```json
+{
+  "tasks": [{ "task": "Implement the change", "role": "builder", "isolation": "worktree" }]
+}
+```
+
+Workers start at the repository root at the parent's committed `HEAD`. They do not see uncommitted parent edits. Leave worker changes uncommitted: `delegate_apply` uses the diff against the worker's `HEAD`. Worktrees isolate edits, not filesystem access.
+
+The optional root `isolation` configuration object merges per field across scopes:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `setupCommand` | `null` | Shell command run in the worktree before each job, with a 30-minute timeout. |
+| `poolDir` | `null` | Pool location; null uses `<git-common-dir>/delegate-worktrees`. |
+| `initialPoolSize` | `2` | Minimum total slots to pre-warm and retain; `0` disables pre-warming. |
+| `maxPoolSize` | `8` | Maximum total slots shared by sessions. |
+| `idleTimeoutMinutes` | `60` | Minimum idle age before a surplus slot can be removed. |
+| `resetRemove` | `[]` | Extra paths removed during reset, including ignored paths. |
+
+Pool sizes are integers, with `initialPoolSize >= 0`, `maxPoolSize >= 1`, and the minimum no greater than the maximum. The idle timeout is an integer of at least one minute. Configure `setupCommand` only in trusted configuration: it runs in a shell with `PI_DELEGATE_WORKTREE` set to the slot path.
+
+Sessions share stable numbered slots in the pool. At session start, the extension recovers stale slots, removes eligible idle surplus, and pre-warms up to the shared minimum in the background. Jobs reuse free slots before growing the pool; when full, they remain queued with reason `no free worktree`. Preparing a slot does not consume an active worker slot. Preparation checks out the parent repository's launch commit, removes untracked files and `resetRemove` paths, and runs setup. Ignored files otherwise persist across jobs, so use `resetRemove` for caches or build output that must not leak.
+
+A successful isolated result includes `worktree` and `changes.files`, with each changed path, its status (`added`, `modified`, or `removed`), and changed line ranges. The slot stays locked for inspection and review. Failed, timed-out, and cancelled jobs release their slots immediately and do not return a worktree.
+
+If a queued job needs a slot and this session holds completed worktrees, `delegate_wait` can return early. Apply or release a completed job, then wait again.
+
+Use `delegate_apply` to apply the changes to the parent working tree. Supply repository-relative file paths. With the default `release: true`, unselected changes are discarded:
+
+```json
+{ "id": "w3", "files": ["src/example.ts"], "release": true }
+```
+
+Omit `files` to apply all changes, including binary and untracked files. Applying does not commit or stage changes. On conflict, nothing is applied and the slot stays available for inspection. `release` defaults to `true`; set it to `false` to keep the slot after a successful apply. Calling `delegate_cancel` on a finished isolated job releases its slot without changing its result. Slots are also released when jobs leave the last-50 history or the session ends. Cleanup runs at startup, after release, and at shutdown, not on a timer; surplus slots can remain past the idle timeout until the next cleanup.
+
 ### Consult an advisor
 
 An eligible subagent can call `consult_advisor` with `{ "question": "Check this conclusion" }`. The default target is the next higher tier in its resolved model set. To jump to a specific higher tier, use `{ "question": "Check this conclusion", "target": "advisor" }`, where `target` is a tier ID. Subagents at the top tier have no advisor. Explicit global (`PI_DELEGATE_TOOLS`) and per-task (`tools`) allowlists remain authoritative: include `consult_advisor` in each explicit list that applies to enable it where eligible. It is not added to restricted lists automatically.
@@ -354,24 +394,39 @@ Finished results are available by ID for the last 50 jobs in the session. The to
 
 Run `npm test` and `npm run typecheck` for local checks. Neither starts real agents.
 
-Run **`npm run test:live`** manually from the checkout to test artifact handoff with real read-only workers. This uses model credits. It requires an authenticated `pi` on PATH (or `PI_DELEGATE_PI_BIN`). Workers use the Pi default model unless you set `PI_DELEGATE_LIVE_MODEL` to a `provider/model` ID. The suite uses the local scheduler and formatter, not a globally installed copy of this extension.
+Run **`npm run test:live`** manually from the checkout to test artifact handoff with real reviewers and worktree isolation with a real builder. The builder edits two files in a temporary Git repository. The test checks that the parent stays clean until selective apply, that changes remain unstaged, and that release resets the slot. This uses model credits. It requires an authenticated `pi` on PATH (or `PI_DELEGATE_PI_BIN`). The suite uses the local scheduler and formatter, not a globally installed copy of this extension.
+
+Live tests select the first available model in this order:
+
+1. `PI_DELEGATE_LIVE_ARTIFACTS_MODEL` or `PI_DELEGATE_LIVE_WORKTREE_MODEL` for the specific test.
+2. `PI_DELEGATE_LIVE_MODEL` for both tests.
+3. The global delegate configuration's `fast` profile, including its thinking level and any `defaultModelSet` override. There is no parent model for routing.
+4. Pi's default model.
+
+Explicit model overrides use `provider/model` IDs and do not inherit the profile's thinking level. For example:
+
+```sh
+PI_DELEGATE_LIVE_ARTIFACTS_MODEL=openai-codex/gpt-6-luna \
+PI_DELEGATE_LIVE_WORKTREE_MODEL=openai-codex/gpt-5.6-terra npm run test:live
+```
 
 One producer returns valid JSON, one gets an impossible schema, and one intentionally times out. A consumer must see one JSON copy, report the validation error, and distinguish the timed-out task from its result. The timeout and failed validation are expected; failed assertions are not.
 
 ## Environment settings
 
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
-- `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
+- `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). Non-isolated depth-one workers that can delegate also get `delegate_apply` and `delegate_cancel` when `features.worktree` is enabled. An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
 - `PI_DELEGATE_EXTRA_ARGS` — additional CLI arguments for write roles; read-only roles only accept `--offline` from this setting
+- `PI_DELEGATE_WORKTREE` — absolute slot path set for setup and isolated workers, including nested jobs. Do not set it manually.
 - `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH`, `PI_DELEGATE_FEATURES`, `PI_DELEGATE_ADVISOR_TIERS` — internal: inherited by workers to use the parent's coordinator and feature flags; do not set them manually
 
 When a resolved profile controls the model or thinking level, conflicting `--provider`, `--model`, and `--thinking` entries are removed from `PI_DELEGATE_EXTRA_ARGS`. Worker mode and session selection flags are ignored. When the task or launcher controls the tool list, conflicting `--tools` entries are removed so extra arguments cannot widen it.
 
 ## Notes
 
-- Subagents run in the same CWD as the main session.
+- Subagents run in the same CWD as the main session unless worktree isolation is requested.
 - The session coordinator uses a private local socket (a named pipe on Windows). By default depth-one subagents can call `delegate_tasks`. Set `features.nesting` to `false` to disable nesting. The default subagent tool allowlist includes `delegate_tasks` at depth one; an explicit `PI_DELEGATE_TOOLS` or per-task `tools` list must include it to allow delegation. Depth-two subagents cannot delegate. An active subagent counts toward both limits; one waiting for children keeps its live-process slot but releases its active slot until its children finish. Root subagents reserve one live-process slot for children, so the live-process cap cannot prevent all nested work. Cancelling a parent stops its queued and running descendants. Parallel nested `delegate_tasks` calls in the same subagent are rejected; other tool calls must finish before that subagent releases its active slot. Top-level queued tasks appear in the parent's live widget and can be cancelled with `/cancel-worker <id>`. The live widget groups nested tasks immediately below their parent (for example, `w1`, `w1.1`, `w1.2`, `w2`); nested tasks also appear in their subagent's tool result. Cancelling a top-level parent also cancels its descendants. Results include `queue_wait_ms`. Closing the session stops its coordinator and subagents.
 - Worker stderr retained for error reports is limited to its last 8,192 characters. Error messages indicate when earlier stderr was truncated.
 - RPC stdout records are limited to 16 MiB each. An oversized record stops that worker and returns a protocol error instead of leaving its task waiting for completion.

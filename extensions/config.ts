@@ -59,6 +59,24 @@ export type ParentModelRoute = {
   modelSet: string;
 };
 
+export type IsolationConfig = {
+  setupCommand: string | null;
+  poolDir: string | null;
+  initialPoolSize: number;
+  maxPoolSize: number;
+  idleTimeoutMinutes: number;
+  resetRemove: string[];
+};
+
+export const DEFAULT_ISOLATION: IsolationConfig = {
+  setupCommand: null,
+  poolDir: null,
+  initialPoolSize: 2,
+  maxPoolSize: 8,
+  idleTimeoutMinutes: 60,
+  resetRemove: [],
+};
+
 export type DelegateConfig = {
   version?: 1;
   defaultProfile?: ProfileName;
@@ -67,6 +85,7 @@ export type DelegateConfig = {
   modelSets?: Record<string, DelegateModelSetConfig | null>;
   parentModelRoutes?: ParentModelRoute[] | null;
   features?: Partial<FeatureFlags>;
+  isolation?: Partial<IsolationConfig>;
 };
 
 export type ResolvedDelegateConfig = {
@@ -77,6 +96,7 @@ export type ResolvedDelegateConfig = {
   modelSets: Record<string, DelegateModelSetConfig>;
   parentModelRoutes: ParentModelRoute[];
   features: FeatureFlags;
+  isolation: IsolationConfig;
 };
 
 export type LoadedDelegateConfig = {
@@ -99,6 +119,7 @@ const ROOT_FIELDS = new Set([
   "modelSets",
   "parentModelRoutes",
   "features",
+  "isolation",
 ]);
 const PROFILE_FIELDS = new Set(["model", "thinkingLevel"]);
 const MODEL_SET_FIELDS = new Set(["profiles", "tiers"]);
@@ -106,7 +127,7 @@ const TIER_FIELDS = new Set(["id", "model", "thinkingLevel", "advisorOnly"]);
 const ROUTE_FIELDS = new Set(["models", "modelSet"]);
 const FEATURE_NAME_SET = new Set<string>(FEATURE_NAMES);
 const MODEL_SET_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const MODEL_PATTERN = /^[^/\s]+\/[^/\s][^\s]*$/;
+export const MODEL_PATTERN = /^[^/\s]+\/[^/\s][^\s]*$/;
 
 function objectValue(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -284,6 +305,41 @@ function decodeFeatures(rawFeatures: unknown, warnings: string[]): Partial<Featu
   return decoded;
 }
 
+function decodeIsolation(value: unknown, warnings: string[]): Partial<IsolationConfig> {
+  const isolation = objectValue(value, "isolation");
+  const decoded: Partial<IsolationConfig> = {};
+  for (const [field, entry] of Object.entries(isolation)) {
+    switch (field) {
+      case "setupCommand":
+      case "poolDir":
+        if (entry !== null && typeof entry !== "string") {
+          throw new TypeError(`isolation.${field} must be a string or null`);
+        }
+        decoded[field] = entry;
+        break;
+      case "initialPoolSize":
+      case "maxPoolSize":
+      case "idleTimeoutMinutes": {
+        const minimum = field === "initialPoolSize" ? 0 : 1;
+        if (typeof entry !== "number" || !Number.isSafeInteger(entry) || entry < minimum) {
+          throw new TypeError(`isolation.${field} must be an integer of at least ${minimum}`);
+        }
+        decoded[field] = entry;
+        break;
+      }
+      case "resetRemove":
+        if (!Array.isArray(entry) || !entry.every((path) => typeof path === "string")) {
+          throw new TypeError("isolation.resetRemove must be an array of strings");
+        }
+        decoded.resetRemove = [...entry];
+        break;
+      default:
+        warnings.push(`unknown isolation field ignored: ${field}`);
+    }
+  }
+  return decoded;
+}
+
 export function decodeDelegateConfig(value: unknown): {
   value: DelegateConfig;
   warnings: string[];
@@ -377,6 +433,10 @@ export function decodeDelegateConfig(value: unknown): {
     config.features = decodeFeatures(root.features, warnings);
   }
 
+  if (root.isolation !== undefined) {
+    config.isolation = decodeIsolation(root.isolation, warnings);
+  }
+
   return { value: config, warnings };
 }
 
@@ -409,12 +469,17 @@ export function mergeDelegateConfigs(
     modelSets: {},
     parentModelRoutes: [],
     features: { ...DEFAULT_FEATURES },
+    isolation: { ...DEFAULT_ISOLATION, resetRemove: [] },
   };
 
   for (const config of configs) {
     if (!config) continue;
     if (config.defaultProfile) merged.defaultProfile = config.defaultProfile;
     Object.assign(merged.features, config.features);
+    if (config.isolation) {
+      Object.assign(merged.isolation, config.isolation);
+      if (config.isolation.resetRemove) merged.isolation.resetRemove = [...config.isolation.resetRemove];
+    }
     mergeProfiles(merged.profiles, config.profiles);
 
     if (Object.hasOwn(config, "defaultModelSet")) {
@@ -460,6 +525,10 @@ export function mergeDelegateConfigs(
     if (Object.hasOwn(config, "parentModelRoutes")) {
       merged.parentModelRoutes = config.parentModelRoutes ?? [];
     }
+  }
+
+  if (merged.isolation.initialPoolSize > merged.isolation.maxPoolSize) {
+    throw new TypeError("isolation.initialPoolSize must not exceed isolation.maxPoolSize");
   }
 
   if (

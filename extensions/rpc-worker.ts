@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { gitEnvironment } from "./worktree-git.ts";
 import { fileURLToPath } from "node:url";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
@@ -58,7 +59,7 @@ export type RpcWorker = {
   ): Promise<PromptOutput>;
   getUsage(): Usage;
   abort(): void;
-  dispose(): void;
+  dispose(): void | Promise<void>;
 };
 
 export function emptyUsage(): Usage {
@@ -296,6 +297,7 @@ export function buildWorkerArgs(
 
 export function createRpcWorker(options: {
   cwd: string;
+  worktree?: string;
   tools: string[];
   model?: string | null;
   thinkingLevel?: ThinkingLevel | null;
@@ -337,7 +339,8 @@ export function createRpcWorker(options: {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
       ...(options.coordinatorEndpoint ? { env: {
-        ...process.env,
+        ...(options.worktree ? gitEnvironment() : process.env),
+        ...(options.worktree ? { PI_DELEGATE_WORKTREE: options.worktree } : {}),
         PI_DELEGATE_COORDINATOR_ENDPOINT: options.coordinatorEndpoint,
         PI_DELEGATE_WORKER_TOKEN: options.workerToken,
         PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
@@ -355,6 +358,10 @@ export function createRpcWorker(options: {
     throw error;
   }
   if (history) proc.once("close", history.dispose);
+  const exited = options.worktree ? new Promise<void>((resolve) => {
+    proc.once("exit", () => resolve());
+    proc.once("close", () => resolve());
+  }) : undefined;
 
   let disposed = false;
   let awaitingAbortedSettle: string | undefined;
@@ -820,6 +827,11 @@ export function createRpcWorker(options: {
 
     dispose() {
       terminateWorker(new Error("Worker disposed"));
+      if (exited) {
+        // A worktree cannot be reset or reused while its worker can still write to it.
+        const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
+        return exited.finally(() => clearTimeout(timer));
+      }
     },
   };
 }

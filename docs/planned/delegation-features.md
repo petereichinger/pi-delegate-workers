@@ -20,8 +20,8 @@ Build order: features, structured results, task dependencies, artifact handoff, 
 | 1 | `features` flags for `nesting` and `advisor` | `0.22.0` | Done. See [Deviations](#deviations-in-step-1). |
 | 2 | Structured results | `0.23.0` | Done. The result field is `data`, not `output`. See [Deviations](#deviations-in-step-1). |
 | 3 | Task dependencies | `0.24.0` | Done. |
-| 4 | Artifact handoff | `0.25.0` | Done. See [live tests and 0.25.1 fixes](artifact-labels.md). Only `worktree` and `replicas` remain reserved. |
-| 5 | Worktree isolation with the pool | — | Not started. |
+| 4 | Artifact handoff | `0.25.0` | Done. See [live tests and 0.25.1 fixes](artifact-labels.md). |
+| 5 | Worktree isolation with the pool | `0.26.0` | Done. Only `replicas` remains reserved. |
 | 6 | Redundant reviews | — | Not started. |
 
 ## Features
@@ -265,7 +265,7 @@ A new `tests/artifacts.test.ts`: prompt content and order, the default and expli
 
 Write roles can work in a Git worktree. Parallel write jobs then cannot change the same files.
 
-The worktrees come from a pool. The extension creates the pooled worktrees and runs the setup command before a job needs them. A job then starts in seconds. This matters for a repository where the setup, for example `yarn install`, takes many minutes.
+Sessions share an elastic pool of worktrees. Pre-warming moves expensive setup, such as `yarn install`, off the normal job launch path. Bursts can grow the pool on demand. Surplus worktrees remain available for reuse until idle cleanup.
 
 ```json
 {
@@ -292,33 +292,40 @@ The worktrees come from a pool. The extension creates the pooled worktrees and r
 | --- | --- | --- | --- |
 | `setupCommand` | string or `null` | none | Shell command that prepares a worktree. It runs in the worktree directory. |
 | `poolDir` | string or `null` | `<git-common-dir>/delegate-worktrees` | Directory of the pool. It is shared by linked worktrees of the repository. |
-| `poolSize` | integer, 1 or more | `2` | Number of worktrees in the pool. |
+| `initialPoolSize` | integer, 0 or more | `2` | Minimum total worktrees to pre-warm and retain. Set to `0` for on-demand creation only. |
+| `maxPoolSize` | integer, 1 or more | `8` | Maximum total worktrees across sessions sharing the pool. |
+| `idleTimeoutMinutes` | integer, 1 or more | `60` | Minimum idle time before a surplus worktree is eligible for removal. |
 | `resetRemove` | array of strings | `[]` | Extra paths that the reset removes in addition to untracked files. |
+
+Reject `initialPoolSize > maxPoolSize` after merging configuration. Equal sizes give a fixed pool. The minimum counts all worktrees, not just free ones. Starting a job does not trigger a replacement for the slot it occupies.
 
 The setup command runs a shell command, so set it only in configuration that you control. It runs with the worktree as CWD and with the worktree path in the environment variable `PI_DELEGATE_WORKTREE`.
 
 ### Pool
 
 - The pool directory has one worktree per slot: `<poolDir>/1`, `<poolDir>/2`, and so on. The paths are stable, so install output that contains absolute paths stays valid.
-- Each slot has a lock file, `<poolDir>/<n>.lock`, with the process ID of the pi parent process. The extension creates the lock file exclusively, so two sessions cannot use one slot.
-- A slot is `free`, `preparing`, or `in use`.
-- The pool limits the number of concurrent isolated jobs. When no slot is free, the job stays `queued` and `delegate_status` reports `no free worktree` as the reason.
+- Sessions sharing `poolDir` use the same limits. Serialize allocation, recovery claims, and removal decisions with a short-lived pool lock. Count pending creations toward both size limits. Reserve removals against the minimum and count them toward the maximum until removal succeeds. Do not hold the pool lock during Git operations, setup, or worker execution.
+- Acquire `<poolDir>/<n>.lock` exclusively before creating, recovering, preparing, using, or removing a slot. Record the parent process ID. Recheck the slot state under lock. Skip live owners; never wait for a slot lock while holding the pool lock.
+- A successful job retains its slot lock until release. A completed job awaiting review or application is **not idle**. Store the idle timestamp outside the worktree so that it survives resets and session restarts.
 
 ### Pre-warm
 
 At `session_start`, when `features.worktree` is on and the parent CWD is inside a Git work tree:
 
-1. Recover slots. For each lock file with a process ID of a process that is not alive, reset the worktree and remove the lock file. A lock file of a live process belongs to another session and is not touched.
-2. Fill the pool. For each slot without a worktree, create a worktree with `git worktree add --detach <path> HEAD` and run the setup command. The extension does this one slot at a time in the background. It does not block the session.
+1. Reclaim stale locks only after confirming the owner is dead and the lock has not changed. Reset recovered worktrees and reconcile interrupted creation or removal before making slots available.
+2. Run [idle cleanup](#idle-cleanup).
+3. While the shared total is below `initialPoolSize`, reserve one missing slot, create it with `git worktree add --detach <path> HEAD`, and run setup. Record the idle timestamp and unlock it on success. On failure, roll back the reservation, report the error, and stop this pre-warm pass.
+
+Run this in the background, one slot at a time per session. Recheck the shared total before each reservation. Two sessions starting together can prepare different slots without duplicating setup or exceeding the target.
 
 ### Launch of an isolated job
 
-1. Acquire a free slot. If none is free, stay `queued`.
-2. Set the state to `preparing`. A preparing job takes no active slot.
+1. Reuse a free slot first. If none is free and the pool is below `maxPoolSize`, reserve a new slot. Otherwise stay `queued` with `delegate_status` reason `no free worktree`. Retry when capacity changes, including releases by other sessions.
+2. Set the state to `preparing`. A preparing job takes no active worker slot. For a new slot, create the detached worktree at the launch commit. Run setup only once for this launch.
 3. Move the worktree to the base commit with `git checkout --detach <sha>`. The base commit is `HEAD` of the parent repository at launch.
 4. Run `git clean -fd`. This removes untracked files and keeps ignored files such as `node_modules`. Then remove the paths in `resetRemove`.
 5. Run the setup command with a 30-minute limit. The setup command runs before each job, so a changed lockfile cannot leave old dependencies in the worktree. When the lockfile did not change, an install command such as `yarn install` is fast, because it finds its previous result.
-6. If a step fails, the job ends with `error`. The extension resets the worktree and frees the slot.
+6. If a step fails, the job ends with `error`. Reset and release an existing worktree or roll back a failed creation. Never offer a partially prepared slot for reuse.
 7. Start the worker with the worktree as CWD. This includes the session header of a forked history. Nested jobs inherit the path.
 
 ### Result
@@ -368,7 +375,7 @@ Release resets the worktree and returns the slot to the pool:
 
 1. `git reset --hard HEAD` and `git clean -fd`.
 2. Remove the paths in `resetRemove`.
-3. Remove the lock file.
+3. Record the idle start time after reset succeeds, then release the slot lock. Give queued jobs a chance to reuse the slot before cleanup.
 
 The extension releases the worktree when:
 
@@ -379,9 +386,25 @@ The extension releases the worktree when:
 
 A job that did not run the setup for the next job keeps its ignored files. Stale build output or caches can therefore stay in the worktree. Use `resetRemove` for files that must not leak from one job to the next.
 
+### Idle cleanup
+
+Run cleanup at session start, after release, and at session shutdown. There is no timer or daemon. A worktree can remain on disk past its timeout until the next cleanup pass.
+
+1. Consider free slots in order of oldest idle timestamp first. Skip slots with missing or invalid timestamps.
+2. Acquire the slot lock under the pool lock. Recheck ownership, idle time, and the shared minimum. Reserve removal only if the slot has been idle for at least `idleTimeoutMinutes` and at least `initialPoolSize` worktrees will remain. Do not count unfinished creations as retained worktrees.
+3. Remove only a verified pool worktree with `git worktree remove`. On success, delete its metadata. On failure, report the error and retain the worktree for inspection. Do not force removal. Clear the reservation and release the lock.
+
+For example, with defaults, two sessions start with two worktrees **between them**. Four simultaneous jobs grow the pool to four. After release, all four are reusable. Once the surplus slots have been idle for an hour, the next cleanup pass can shrink the pool to two.
+
 ### Tests
 
-A new `tests/worktree.test.ts`, with a temporary Git repository for each test: pre-warm at session start, recovery of the slot of a dead process, no touch of the slot of a live process, a job that waits for a free slot, the preparing steps in the correct order, the setup command environment and its limit, a failed setup, the result with tracked, untracked, binary, and removed files, release after each failed end state, `delegate_apply` with and without `files`, a conflicting apply, `release` true and false, release by `delegate_cancel`, release when the job leaves the history, release at session end, and each rejection.
+Use a temporary Git repository per test in `tests/worktree.test.ts`. Use a controlled clock for idle time and separate parent processes for lock contention.
+
+- Validate configuration, including zero initial size, equal limits, and a minimum above the maximum.
+- Start two sessions together. Check that they pre-warm only the shared minimum, never prepare the same slot twice, recover dead owners, and leave live owners alone.
+- Check reuse before growth, concurrent creation at the maximum, queuing and wake-up across sessions, preparation order, setup environment and timeout, and rollback after failed setup.
+- Test cleanup at all three triggers, reuse before expiry, timestamp persistence, concurrent cleanup at the minimum, failed removal, and protection of locked slots and completed jobs awaiting review.
+- Check tracked, untracked, binary, and removed files; `delegate_apply` with and without `files`; conflicts; both `release` values; release after each failed end state, cancellation, history eviction, and session end; and each task rejection.
 
 ## Redundant reviews
 

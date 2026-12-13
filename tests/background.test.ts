@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,7 +48,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
   const usageRecords: Parameters<ExtensionAPI["appendUsage"]>[0][] = [];
   let idle = true;
   const ctx = {
-    cwd, hasUI: true, isIdle: () => idle,
+    cwd, sessionManager: { getBranch: () => [] }, hasUI: true, isIdle: () => idle,
     tools: [{ name: "bash" }, ...(process.platform === "win32" ? [{ name: "powershell" }] : [])],
     ui: { theme, setWidget: () => {}, notify: (message: string) => notifications.push(message) },
   } as unknown as ExtensionToolContext;
@@ -71,7 +72,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
       if (definition.name === "delegate_tasks") tool = definition;
       if (definition.name === "delegate_status") statusTool = definition;
       if (definition.name === "delegate_wait") waitTool = definition;
-      if (["delegate_reply", "delegate_steer"].includes(definition.name)) communication.set(definition.name, definition);
+      if (["delegate_reply", "delegate_steer", "delegate_apply"].includes(definition.name)) communication.set(definition.name, definition);
       if (["delegate_pause", "delegate_resume", "delegate_cancel"].includes(definition.name)) controls.set(definition.name, definition);
     },
     registerMessageRenderer: (name: string, renderer: MessageRenderer) => renderers.set(name, renderer),
@@ -95,6 +96,7 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
     cwd, messages, notifications, usageRecords, stop,
     activeTools: () => [...activeTools].sort(),
     setIdle: (value: boolean) => { idle = value; },
+    apply: (id: string, files?: string[], release?: boolean) => communication.get("delegate_apply")!.execute("apply-call", { id, files, release }, undefined, undefined, ctx),
     reply: (questionId: string, message: string) => communication.get("delegate_reply")!.execute("reply-call", { questionId, message }, undefined, undefined, ctx),
     settle: (aborted: boolean) => handlers.get("agent_settled")!({ type: "agent_settled", aborted }, ctx),
     start: () => handlers.get("session_start")!({ type: "session_start" }, ctx),
@@ -471,4 +473,114 @@ test("a paused worker that exits reports an error without a resume request", { s
   assert.equal(r.messages[0]?.details.status, "error");
   assert.match((await r.wait(["w1"])).content[0].text, /worker exited/i);
   await assert.rejects(r.control("resume", "w1"), /finished/i);
+});
+
+async function isolatedRuntime(t: TestContext, release = true, setupCommand: string | null = null) {
+  const r = runtime(t, {}, true);
+  const load = delegateConfigLoader.load.bind(delegateConfigLoader);
+  let enabled = true;
+  t.mock.method(delegateConfigLoader, "load", async (ctx: ExtensionToolContext) => {
+    const loaded = await load(ctx);
+    const config = loaded.config;
+    return { ...loaded, config: {
+      ...config, features: { ...config.features, worktree: enabled },
+      isolation: { ...config.isolation, setupCommand, initialPoolSize: 0, maxPoolSize: 1 },
+    } };
+  });
+  await r.start();
+  assert.ok(r.activeTools().includes("delegate_apply"));
+  await assert.rejects(r.execute({ tasks: [isolated] }), /inside a Git work tree/);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: r.cwd });
+  git("init", "-q");
+  writeFileSync(join(r.cwd, "tracked"), "initial\n");
+  if (release) writeFileSync(join(r.cwd, "release-workers"), "");
+  git("add", "tracked", ...(release ? ["release-workers"] : []));
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base");
+  await r.start();
+  const tree = join(r.cwd, ".git", "delegate-worktrees", "1");
+  return { ...r, tree, lock: tree + ".lock", disable: async () => { enabled = false; await r.start(); } };
+}
+
+const isolated = { task: "write in isolation", role: "builder", isolation: "worktree" };
+const unix = { skip: process.platform === "win32", timeout: 20000 };
+
+test("isolated jobs retain changes, unblock waits, and reuse slots on apply or cancel", unix, async (t) => {
+  const r = await isolatedRuntime(t);
+  await r.execute({ tasks: [isolated] });
+  const result = await r.wait(["w1"]);
+  assert.match(result.content[0].text, /worktree: .*delegate-worktrees\/1/);
+  const status = (await r.status("w1")).details.jobs[0];
+  assert.equal(status.worktree, r.tree);
+  assert.equal(status.changes.files[0].path, "rpc-events.jsonl");
+  assert.ok(existsSync(r.lock));
+  const log = join(r.cwd, "rpc-events.jsonl");
+  assert.ok(!existsSync(log));
+  await r.execute({ tasks: [isolated] });
+  assert.match((await r.wait(["w2"])).content[0].text, /No free worktree/);
+  assert.equal((await r.status("w2")).details.jobs[0].reason, "no free worktree");
+  writeFileSync(join(r.tree, "tracked"), "edited\n");
+  await r.apply("w1", ["tracked"], false);
+  assert.equal(readFileSync(join(r.cwd, "tracked"), "utf8"), "edited\n");
+  assert.ok(existsSync(r.lock));
+  assert.ok(!existsSync(log));
+  writeFileSync(log, "conflict");
+  await assert.rejects(r.apply("w1", ["rpc-events.jsonl"]));
+  assert.ok(existsSync(r.lock));
+  rmSync(log);
+  await r.apply("w1", ["rpc-events.jsonl"]);
+  assert.ok(existsSync(log));
+  await assert.rejects(r.apply("w1"), /no retained worktree/);
+  assert.match((await r.wait(["w2"])).content[0].text, /status: ok/);
+  assert.equal((await r.control("cancel", "w2")).details.status, "released");
+  assert.equal((await r.status("w2")).details.jobs[0].status, "ok");
+  assert.ok(!existsSync(r.lock));
+  await r.execute({ tasks: [isolated] });
+  await r.wait(["w3"]);
+  assert.ok(existsSync(r.lock));
+  await r.disable();
+  assert.ok(!existsSync(r.lock));
+  assert.ok(!r.activeTools().includes("delegate_apply"));
+  await assert.rejects(r.execute({ tasks: [isolated] }), /isolation is disabled/);
+});
+
+test("preparation does not block the active worker slot, and cancellation stops setup", unix, async (t) => {
+  const r = await isolatedRuntime(t, true, "touch preparing; sleep 30");
+  await r.execute({ tasks: [{ ...isolated, role: "implementer" }] });
+  await until(() => existsSync(join(r.tree, "preparing")));
+  assert.equal((await r.status("w1")).details.jobs[0].status, "preparing");
+  await r.execute({ tasks: [{ task: "ordinary", role: "builder" }] });
+  assert.match((await r.wait(["w2"])).content[0].text, /status: ok/);
+  await r.control("cancel", "w1");
+  assert.match((await r.wait(["w1"])).content[0].text, /status: cancelled/);
+  assert.ok(!existsSync(r.lock));
+});
+
+test("cancelled, timed out and failed workers release their worktrees", unix, async (t) => {
+  const r = await isolatedRuntime(t, false);
+  await r.execute({ tasks: [isolated] });
+  await until(() => existsSync(join(r.tree, "rpc-events.jsonl")));
+  await r.control("cancel", "w1");
+  assert.match((await r.wait(["w1"])).content[0].text, /status: cancelled/);
+  assert.ok(!existsSync(r.lock));
+  await r.execute({ tasks: [{ ...isolated, timeoutMs: 1 }] });
+  assert.match((await r.wait(["w2"])).content[0].text, /status: timed out/);
+  assert.ok(!existsSync(r.lock));
+  process.env.PI_DELEGATE_PI_BIN = join(r.cwd, "missing");
+  await r.execute({ tasks: [isolated] });
+  const result = (await r.wait(["w3"])).content[0].text;
+  assert.match(result, /status: error/);
+  assert.doesNotMatch(result, /worktree:/);
+  assert.ok(!existsSync(r.lock));
+});
+
+test("eviction from the last 50 jobs releases the retained slot", unix, async (t) => {
+  const r = await isolatedRuntime(t);
+  await r.execute({ tasks: [isolated] });
+  await r.wait(["w1"]);
+  assert.ok(existsSync(r.lock));
+  process.env.PI_DELEGATE_PI_BIN = join(r.cwd, "missing");
+  const { details } = await r.execute({ tasks: Array.from({ length: 50 }, () => ({ task: "job", role: "builder" })) });
+  await r.wait(details.ids);
+  await until(() => !existsSync(r.lock));
+  assert.deepEqual((await r.status("w1")).details.jobs, []);
 });

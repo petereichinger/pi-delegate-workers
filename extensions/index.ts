@@ -2,6 +2,10 @@ import {
   getSupportedThinkingLevels,
   type Usage,
 } from "@earendil-works/pi-ai";
+import { inWorkTree } from "./worktree-git.ts";
+import { WorktreeSession } from "./worktree-session.ts";
+import type { WorktreeLease } from "./worktree.ts";
+import { describeChanges, type WorktreeChanges } from "./worktree-changes.ts";
 import { minimatch } from "minimatch";
 import {
   keyText,
@@ -80,6 +84,7 @@ import {
 } from "./structured-output.ts";
 
 type TaskRequest = {
+  isolation?: unknown;
   task: string;
   role: WorkerRole;
   profile?: ProfileName;
@@ -96,6 +101,7 @@ type TaskRequest = {
 type ModelSetSource = "task" | "parent-model" | "default" | "none";
 
 type RoutedTask = {
+  isolation?: "worktree";
   task: string;
   timeoutMs?: number;
   tools?: string[];
@@ -131,8 +137,12 @@ type WorkerState = {
 };
 
 const DELEGATE_JOB_HISTORY_LIMIT = 50;
+const NO_FREE_WORKTREE = "no free worktree";
 
 type JobStatus = {
+  reason?: string;
+  worktree?: string;
+  changes?: WorktreeChanges;
   id: string;
   role: WorkerRole;
   label: string;
@@ -142,9 +152,10 @@ type JobStatus = {
   waitingFor?: string[];
 };
 
-type WorkerUiState = PauseStatus | "queued" | "waiting" | "starting" | "working" | "synthesizing" | "done" | "cancelled" | "timed out" | "error";
+type WorkerUiState = PauseStatus | "preparing" | "queued" | "waiting" | "starting" | "working" | "synthesizing" | "done" | "cancelled" | "timed out" | "error";
 
 const WORKER_STATE_STYLES = {
+  preparing: { icon: "", fg: "muted" },
   queued: { icon: "", fg: "muted" },
   waiting: { icon: "", fg: "muted" },
   starting: { icon: "", fg: "muted" },
@@ -160,6 +171,8 @@ const WORKER_STATE_STYLES = {
 } as const;
 
 type JobResultBase = {
+  worktree?: string;
+  changes?: WorktreeChanges;
   id: string;
   task: string;
   timeoutMs?: number;
@@ -209,26 +222,41 @@ const OPTION_FEATURES = {
   [ADVISOR_TOOL]: "advisor",
   outputSchema: "structuredOutput",
   inputs: "artifacts",
+  isolation: "worktree",
+  delegate_apply: "worktree",
 } as const satisfies Record<string, FeatureName>;
 
 function disabledOptionError(option: string): Error | undefined {
   const feature = OPTION_FEATURES[option as keyof typeof OPTION_FEATURES];
   if (feature === undefined || getFeatures()[feature]) return undefined;
-  const action = option === "outputSchema" || option === "inputs" ? "Remove it from the task" : "Remove it from the tool list";
+  const action = option === "outputSchema" || option === "inputs" || option === "isolation" ? "Remove it from the task" : "Remove it from the tool list";
   return new Error(`${option} is disabled (features.${feature}). ${action} or enable features.${feature}.`);
 }
 
-function getWorkerTools(canConsult: boolean, role: WorkerRole): string[] {
-  const nesting = getFeatures().nesting;
-  const canDelegate = nesting && getDepth() + 1 < 2;
+function getWorkerTools(canConsult: boolean, role: WorkerRole, isolated: boolean): string[] {
+  const features = getFeatures();
+  const canDelegate = features.nesting && getDepth() === 0;
+  const canManageWorktrees = canDelegate && features.worktree && !isolated;
   const configured = process.env.PI_DELEGATE_TOOLS?.split(",").map((tool) => tool.trim()).filter(Boolean);
   for (const tool of configured ?? []) {
     const disabled = disabledOptionError(tool);
     if (disabled) throw disabled;
   }
   const allowed = configured?.length
-    ? configured.filter((tool) => (tool !== "delegate_tasks" || canDelegate) && (tool !== REPORT_TOOL || getDepth() === 0) && (tool !== ADVISOR_TOOL || canConsult))
-    : [...DEFAULT_TOOLS, ...(getDepth() === 0 ? [REPORT_TOOL] : []), ...(canDelegate ? ["delegate_tasks"] : []), ...(canConsult ? [ADVISOR_TOOL] : [])];
+    ? configured.filter((tool) => {
+        if (tool === "delegate_tasks") return canDelegate;
+        if (tool === "delegate_apply" || tool === "delegate_cancel") return canManageWorktrees;
+        if (tool === REPORT_TOOL) return getDepth() === 0;
+        if (tool === ADVISOR_TOOL) return canConsult;
+        return true;
+      })
+    : [
+        ...DEFAULT_TOOLS,
+        ...(getDepth() === 0 ? [REPORT_TOOL] : []),
+        ...(canDelegate ? ["delegate_tasks"] : []),
+        ...(canManageWorktrees ? ["delegate_apply", "delegate_cancel"] : []),
+        ...(canConsult ? [ADVISOR_TOOL] : []),
+      ];
   return roleTools(role, allowed, !!configured?.length);
 }
 
@@ -248,11 +276,11 @@ function getCoordinatorLimits() {
   };
 }
 
-function syncAdvisorTool(pi: ExtensionAPI) {
+function syncTool(pi: ExtensionAPI, name: string, enabled: boolean) {
   const active = pi.getActiveTools();
-  const wanted = getFeatures().advisor && pi.getAllTools().some((tool) => tool.name === ADVISOR_TOOL);
-  if (active.includes(ADVISOR_TOOL) !== wanted) {
-    pi.setActiveTools(wanted ? [...active, ADVISOR_TOOL] : active.filter((tool) => tool !== ADVISOR_TOOL));
+  const wanted = enabled && pi.getAllTools().some((tool) => tool.name === name);
+  if (active.includes(name) !== wanted) {
+    pi.setActiveTools(wanted ? [...active, name] : active.filter((tool) => tool !== name));
   }
 }
 
@@ -305,6 +333,14 @@ export function formatModelSetNotification(
   return `Delegate model set changed: ${previous ?? "baseline"} → ${nextLabel}`;
 }
 
+export function resolveWorkerProfile(config: ResolvedDelegateConfig, modelSet: string | undefined, profile: ProfileName) {
+  const route = modelSet === undefined ? undefined : routeWorkerTiers(config, modelSet, profile);
+  const profileConfig = route?.tier === undefined
+    ? { ...config.profiles[profile], ...config.modelSets[modelSet ?? ""]?.profiles?.[profile] }
+    : { model: route.tier.model, thinkingLevel: route.tier.thinkingLevel ?? null };
+  return { profileConfig, higherTiers: route?.higherTiers ?? [] };
+}
+
 export function routeTasks(
   ctx: ExtensionContext,
   tasks: TaskRequest[],
@@ -330,19 +366,23 @@ export function routeTasks(
       );
     }
 
-    const route = modelSet === undefined ? undefined : routeWorkerTiers(config, modelSet, profile);
-    const higherTiers = route?.higherTiers ?? [];
+    const { profileConfig, higherTiers } = resolveWorkerProfile(config, modelSet, profile);
     const readOnly = WORKER_ROLE_POLICY[role].workspace === "read";
-    for (const option of ["outputSchema", "inputs"] as const) {
+    for (const option of ["outputSchema", "inputs", "isolation"] as const) {
       if (request[option] !== undefined) {
         const disabled = disabledOptionError(option);
         if (disabled) throw disabled;
       }
     }
+    if (request.isolation !== undefined) {
+      if (request.isolation !== "worktree") throw new Error('isolation must be "worktree".');
+      if (readOnly) throw new Error("Worktree isolation requires the implementer or builder role.");
+      if (process.env.PI_DELEGATE_WORKTREE) throw new Error("Nested tasks inherit the isolated parent's worktree. Remove isolation.");
+    }
     const inputs = request.inputs === undefined ? undefined : decodeInputs(request.inputs);
     const outputSchema = request.outputSchema === undefined ? undefined : decodeOutputSchema(request.outputSchema);
     const advisorEnabled = getFeatures().advisor;
-    const allowed = getWorkerTools(advisorEnabled && higherTiers.length > 0, role);
+    const allowed = getWorkerTools(advisorEnabled && higherTiers.length > 0, role, !!request.isolation);
     if (!allowed.length) throw new Error(`No tools in PI_DELEGATE_TOOLS are available to the ${role} role`);
     let tools: string[] | undefined = readOnly ? allowed : undefined;
     if (request.tools !== undefined) {
@@ -362,11 +402,9 @@ export function routeTasks(
       }
     }
     const advisorTiers = advisorEnabled && (tools ?? allowed).includes(ADVISOR_TOOL) ? higherTiers : undefined;
-    const profileConfig = route?.tier === undefined
-      ? { ...config.profiles[profile], ...config.modelSets[modelSet ?? ""]?.profiles?.[profile] }
-      : { model: route.tier.model, thinkingLevel: route.tier.thinkingLevel ?? null };
     const routed: RoutedTask = {
       task: request.task,
+      ...(request.isolation === "worktree" ? { isolation: "worktree" } : {}),
       role,
       ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
       ...(tools === undefined ? {} : { tools }),
@@ -411,6 +449,7 @@ function buildWorkerPrompt(task: RoutedTask, sharedContext?: string, dependencyN
     "",
     "Rules:",
     "- stay tightly scoped to the assigned task",
+    ...(task.isolation || process.env.PI_DELEGATE_WORKTREE ? ["- work only in the current isolated worktree; leave changes uncommitted for the parent to apply"] : []),
     "- use only the available tools",
     "- cite concrete file paths when possible",
     "- briefly state what you are currently working on before each new investigation step; these progress messages are shown live to the parent",
@@ -519,6 +558,7 @@ function formatResults(results: JobResult[]): { text: string; outputRanges: Resu
       `## ${result.id} — ${result.task}`,
       "",
       `status: ${resultStatus(result)}`,
+      ...(result.worktree ? [`worktree: ${result.worktree}`, `changes: ${JSON.stringify(result.changes)}`] : []),
       ...(result.name ? [`name: ${result.name}`] : []),
       ...(result.inputs ? [`inputs: ${JSON.stringify(result.inputs)}`] : []),
       ...(result.omittedInputs ? [`omittedInputs: ${JSON.stringify(result.omittedInputs)}`] : []),
@@ -576,7 +616,7 @@ function renderResults(text: string, outputRanges: ResultOutputRange[] | undefin
 
 function getWorkerUiState(status: string): WorkerUiState {
   if (status === "pausing" || status === "paused" || status === "resuming") return status;
-  if (status === "queued" || status === "waiting") return status;
+  if (status === "queued" || status === "waiting" || status === "preparing") return status;
   if (status === "synthesizing") return "synthesizing";
   if (status === "done") return "done";
   if (status === "cancelled") return "cancelled";
@@ -691,6 +731,7 @@ export async function runTask(
     widgetRefresh?: WidgetRefresh<ExtensionContext>;
     coordinatorEndpoint?: string;
     workerDepth?: number;
+    worktree?: string;
     workerToken?: string;
     features?: FeatureFlags;
     state?: WorkerState;
@@ -708,10 +749,11 @@ export async function runTask(
     abortController.signal,
     deadlineController.signal,
   ]);
-  const tools = task.tools ?? getWorkerTools(!!task.advisorTiers?.length, task.role);
+  const tools = task.tools ?? getWorkerTools(!!task.advisorTiers?.length, task.role, !!task.isolation);
   const advisorTiers = tools.includes(ADVISOR_TOOL) ? task.advisorTiers : undefined;
   const worker = (options.createWorker ?? createRpcWorker)({
-    cwd: ctx.cwd,
+    cwd: options.worktree ?? ctx.cwd,
+    worktree: options.worktree,
     tools,
     enforceTools: options.background || task.tools !== undefined,
     readOnly: WORKER_ROLE_POLICY[task.role].workspace === "read",
@@ -940,7 +982,7 @@ export async function runTask(
     };
   } finally {
     if (deadline) clearTimeout(deadline);
-    worker.dispose();
+    await worker.dispose();
     if (!options.state) {
       workers.delete(id);
       updateWidget();
@@ -968,6 +1010,8 @@ export async function scheduleTask(
     parentToken?: string;
     features?: FeatureFlags;
     dependencies?: string[];
+    worktrees?: WorktreeSession;
+    onWorktreeBlocked?: () => void;
     inputs?: ArtifactInput[];
     jobResult?: JobLookup;
     onDependencyReady?: () => void;
@@ -999,6 +1043,8 @@ export async function scheduleTask(
     abortController.signal,
   ]);
   let result: JobResult | undefined;
+  let lease: WorktreeLease | undefined;
+  const worktrees = options.worktrees;
   try {
     const inputs = options.inputs ?? [];
     const resolved = dependencies.length || inputs.length
@@ -1012,6 +1058,25 @@ export async function scheduleTask(
       updateWidget();
       options.onDependencyReady?.();
     }
+    if (task.isolation) {
+      if (!worktrees) throw new Error("Worktree isolation requires a Git work tree.");
+      lease = await worktrees.acquire(signal, () => {
+        state.status = "preparing";
+        state.latestMessage = "Preparing worktree";
+        updateWidget();
+      }, () => {
+        if (state.latestMessage === NO_FREE_WORKTREE) return;
+        state.status = "queued";
+        state.latestMessage = NO_FREE_WORKTREE;
+        updateWidget();
+        options.onWorktreeBlocked?.();
+      }, !!options.parentToken);
+      signal.throwIfAborted();
+      state.status = "queued";
+      state.latestMessage = "Waiting for an active slot";
+      updateWidget();
+      options.onDependencyReady?.();
+    }
     const slot = await coordinator.acquire(signal, options.depth ?? 1, options.parentToken);
     const queueWaitMs = Date.now() - startedWaiting;
     queued.delete(id);
@@ -1020,7 +1085,7 @@ export async function scheduleTask(
       const taskSignal = AbortSignal.any([signal, slot.signal]);
       const artifacts = resolved && inputs.length ? buildArtifacts(inputs, resolved.sources) : undefined;
       const completed = await runTask(ctx, workers, task, id, {
-        ...options, state, coordinatorEndpoint: coordinator.endpoint,
+        ...options, state, worktree: lease?.path, coordinatorEndpoint: coordinator.endpoint,
         dependencyNote: resolved?.note, artifactBlocks: artifacts?.blocks,
         workerDepth: options.depth ?? 1, workerToken: slot.token,
         features: options.features, signal: taskSignal,
@@ -1028,6 +1093,13 @@ export async function scheduleTask(
       result = { ...completed, ...artifacts?.usage, queueWaitMs };
     } finally {
       slot.release();
+    }
+    if (lease && result.ok) {
+      const changes = await describeChanges(lease.path);
+      signal.throwIfAborted();
+      worktrees!.retain(id, lease);
+      result = { ...result, worktree: lease.path, changes };
+      lease = undefined;
     }
   } catch (error) {
     const skipped = !signal.aborted && error instanceof SkippedJobError;
@@ -1039,15 +1111,16 @@ export async function scheduleTask(
       timedOut: false,
       ...(skipped ? { skipped: true } : {}),
       output: signal.aborted
-        ? `Job ${id} was cancelled before launch.`
+        ? `Job ${id} was cancelled${result ? "" : " before launch"}.`
         : skipped
           ? [`Job ${id} was skipped because a job it waited for did not succeed:`, ...error.notes.map((note) => `- ${note}`)].join("\n")
           : error instanceof Error ? error.message : String(error),
-      durationMs: 0,
-      queueWaitMs: Date.now() - startedWaiting,
-      usage: emptyUsage(),
+      durationMs: result?.durationMs ?? 0,
+      queueWaitMs: result?.queueWaitMs ?? Date.now() - startedWaiting,
+      usage: result?.usage ?? emptyUsage(),
     };
   } finally {
+    if (lease) await worktrees!.discard(lease);
     queued.delete(id);
     workers.delete(id);
     updateWidget();
@@ -1069,6 +1142,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
   const workerToken = process.env.PI_DELEGATE_WORKER_TOKEN;
   if (inheritedEndpoint && (depth !== 1 || !workerToken)) return;
 
+  let worktrees: WorktreeSession | undefined;
   const workers = new Map<string, WorkerState>();
   const queued = new Map<string, WorkerState>();
   const recent = new Map<string, { result: JobResult; pendingCollection: boolean }>();
@@ -1079,6 +1153,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
   const suppressWake = new Set<string>();
   let delivery: ReturnType<typeof setImmediate> | undefined;
   let parentContext: ExtensionContext | undefined;
+  const worktreeWaiters = new Set<() => void>();
+  const notifyWorktreeWaiters = () => {
+    for (const notify of worktreeWaiters) notify();
+  };
   const pauseWatchers = new Set<(id: string) => void>();
   const onPauseChange = (id: string, status: PauseStatus | undefined) => {
     if (status === "pausing") for (const watcher of pauseWatchers) watcher(id);
@@ -1184,7 +1262,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           customType: result ? "delegate-job-result" : "delegate-worker-events",
           content: batch.map(eventText).join("\n\n"),
           display: true,
-          details: result ? { id: result.id, status: resultStatus(result), usage: result.usage, outputRanges: formatResults([result]).outputRanges } : { events: batch },
+          details: result ? { id: result.id, ...(result.worktree ? { worktree: result.worktree, changes: result.changes } : {}), status: resultStatus(result), usage: result.usage, outputRanges: formatResults([result]).outputRanges } : { events: batch },
         }, { triggerTurn, ...(triggerTurn ? { deliverAs: "steer" as const } : {}) });
       };
       if (active && !stopped) {
@@ -1243,11 +1321,40 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     try {
       await Promise.all([closeCoordinator(), Promise.allSettled(jobs.values())]);
     } finally {
+      await worktrees?.close();
+      worktrees = undefined;
       recent.clear();
       widgetRefresh.cancel();
     }
   };
 
+  const canIsolate = () => getFeatures().worktree && !process.env.PI_DELEGATE_WORKTREE;
+  const openPool = (ctx: ExtensionContext, config: ResolvedDelegateConfig) =>
+    new WorktreeSession(ctx.cwd, config.isolation, (message) => {
+      if (ctx.hasUI) ctx.ui.notify(message, "error");
+      else console.error(message);
+    });
+  const registerApply = () => pi.registerTool({
+    name: "delegate_apply",
+    label: "Apply Delegate Changes",
+    description: "Apply a finished job's worktree changes without staging. Release the worktree on success unless release is false.",
+    parameters: Type.Object({
+      id: Type.String({ minLength: 1 }),
+      files: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, uniqueItems: true, description: "Repository-relative paths. Omit for all changes." })),
+      release: Type.Optional(Type.Boolean({ default: true })),
+    }, { additionalProperties: false }),
+    async execute(_callId, { id, files, release = true }, signal, _update, ctx) {
+      signal?.throwIfAborted();
+      const key = normalizeWorkerId(id);
+      if (!canIsolate() || !worktrees || !key) throw new Error(`Job ${id} has no retained worktree.`);
+      await worktrees.apply(key, ctx.cwd, files, release);
+      return {
+        content: [{ type: "text", text: `Applied changes from ${key}. Worktree ${release ? "released" : "retained"}.` }],
+        details: { id: key, released: release },
+      };
+    },
+  });
+  let offeredIsolation = canIsolate();
   pi.on("session_start", async (_event, ctx) => {
     await stopJobs();
     lifetime = new AbortController();
@@ -1258,7 +1365,17 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       const loaded = await delegateConfigLoader.load(ctx);
       if (!inheritedEndpoint) {
         sessionFeatures = loaded.config.features;
-        syncAdvisorTool(pi);
+        if (offeredIsolation !== canIsolate()) {
+          offeredIsolation = canIsolate();
+          registerTasks();
+          if (offeredIsolation) registerApply();
+        }
+        syncTool(pi, ADVISOR_TOOL, getFeatures().advisor);
+        syncTool(pi, "delegate_apply", offeredIsolation);
+        if (offeredIsolation && await inWorkTree(ctx.cwd)) {
+          worktrees = openPool(ctx, loaded.config);
+          worktrees.start(lifetime.signal);
+        }
       }
       notifyModelSet(ctx, loaded.config, ctx.model);
       if (loaded.warnings.length > 0 && ctx.hasUI) {
@@ -1388,13 +1505,15 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     },
   });
 
-  if (!inheritedEndpoint) {
+  if (offeredIsolation) registerApply();
+  if (!inheritedEndpoint || offeredIsolation) {
     const controls = {
-      cancel: "Permanently cancel an active delegate job, including queued or paused jobs.",
+      cancel: "Permanently cancel an active delegate job, including queued or paused jobs, or release a finished job’s worktree.",
       pause: "Pause a running subagent job. New jobs stop launching once the pause takes effect.",
       resume: "Queue a paused job to continue in the same subagent session.",
     } as const;
     for (const action of ["cancel", "pause", "resume"] as const) {
+      if (inheritedEndpoint && action !== "cancel") continue;
       pi.registerTool({
         name: `delegate_${action}`,
         label: `Delegate ${action[0]!.toUpperCase()}${action.slice(1)}`,
@@ -1407,6 +1526,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           signal?.throwIfAborted();
           const id = normalizeWorkerId(params.id);
           if (!id) throw new Error(`Invalid delegate job ID: ${JSON.stringify(params.id)}.`);
+          if (action === "cancel" && worktrees?.has(id)) {
+            await worktrees.release(id);
+            return { content: [{ type: "text", text: `Job ${id}: worktree released.` }], details: { id, status: "released" } };
+          }
           const state = getJobForControl(id);
           let status: string;
           if (action === "cancel") status = cancelJob(state, ctx);
@@ -1480,7 +1603,8 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       const blocker = pauseBlocker();
       const describeJob = (state: WorkerState) => {
         const status = activeJobStatus(state);
-        if (blocker && status.status === "queued") status.progress = `Waiting for ${blocker} to resume or end`;
+        if (state.latestMessage === NO_FREE_WORKTREE) status.reason = NO_FREE_WORKTREE;
+        else if (blocker && status.status === "queued") status.progress = `Waiting for ${blocker} to resume or end`;
         return status;
       };
       let jobs: JobStatus[];
@@ -1495,6 +1619,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           role: result.role,
           label: compactStatusText(result.task),
           status: resultStatus(result),
+          ...(worktrees?.has(result.id) ? { worktree: result.worktree, changes: result.changes } : {}),
         }] : [];
       }
       const text = jobs.length > 0 ? JSON.stringify(jobs, null, 2)
@@ -1582,7 +1707,10 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       const jobIds = uniqueIds.filter((id) => !skipped.has(id));
       const selection = new Set(jobIds);
       const waiting = jobIds.filter((id) => !completed.has(id));
-      if (waiting.length && (!any || !completed.size) && !inbox.has(selection, matchesWait)) {
+      const blockedOnWorktree = () => waiting.some((id) => queued.get(id)?.latestMessage === NO_FREE_WORKTREE)
+        && [...recent.keys()].some((id) => worktrees?.has(id));
+      if (waiting.length && (!any || !completed.size) && !inbox.has(selection, matchesWait) && !blockedOnWorktree()) {
+        let onBlocked: (() => void) | undefined;
         let listener: Disposable | undefined;
         let onPause: ((id: string) => void) | undefined;
         let unsubscribe: (() => void) | undefined;
@@ -1609,6 +1737,8 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
               }
             };
             pauseWatchers.add(onPause);
+            onBlocked = () => { if (blockedOnWorktree()) resolve(); };
+            worktreeWaiters.add(onBlocked);
           });
           const pending = waiting.map((id) => jobs.get(id)!.then((result) => { completed.set(id, result); }));
           const completion = Promise.race([any ? Promise.race(pending) : Promise.all(pending), interrupted]);
@@ -1618,6 +1748,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         } finally {
           listener?.[Symbol.dispose]();
           if (onPause) pauseWatchers.delete(onPause);
+          if (onBlocked) worktreeWaiters.delete(onBlocked);
           unsubscribe?.();
           waitSelections.delete(selection);
           scheduleDelivery();
@@ -1648,6 +1779,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       const skippedIds = [...skipped];
       const footer = [
         ...events.filter((event) => !isTerminal(event) || !returned.has(event.jobId)).map(eventText),
+        ...(blockedOnWorktree() ? ["No free worktree. Apply or release a finished job with delegate_apply or delegate_cancel."] : []),
         ...(pendingIds.length ? [`Still pending: ${pendingIds.join(", ")}.`] : []),
         ...(skippedIds.length ? [`Not waited on (paused, waiting for dependencies, or blocked from launch): ${skippedIds.join(", ")}.`] : []),
       ];
@@ -1658,7 +1790,12 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     },
   });
 
-  const taskSchema = Type.Object({
+  const taskSchema = () => Type.Object({
+    ...(canIsolate() ? {
+      isolation: Type.Optional(Type.Literal("worktree", {
+        description: "Run an implementer or builder in a detached Git worktree at HEAD. Inspect the result, then use delegate_apply or delegate_cancel to release it.",
+      })),
+    } : {}),
     task: Type.String({ description: "Focused task for one subagent" }),
     name: Type.Optional(Type.String({
       pattern: TASK_NAME_PATTERN.source,
@@ -1727,7 +1864,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     return box;
   });
 
-  pi.registerTool({
+  const registerTasks = () => pi.registerTool({
     name: "delegate_tasks",
     label: "Delegate Tasks",
     description:
@@ -1750,7 +1887,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       "Use a task's tools field to narrow its role allowlist. Investigators and reviewers cannot run shell commands, discover extension tools, modify files, or delegate.",
     ],
     parameters: Type.Object({
-      tasks: Type.Array(taskSchema, { minItems: 1 }),
+      tasks: Type.Array(taskSchema(), { minItems: 1 }),
       sharedContext: Type.Optional(
         Type.String({
           description: "Extra context to prepend to each subagent task",
@@ -1774,7 +1911,13 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         : undefined;
       const background = !inheritedEndpoint;
       if (background) parentContext = ctx;
-      const tasks = routeTasks(ctx, requests, (await delegateConfigLoader.load(ctx)).config);
+      const { config } = await delegateConfigLoader.load(ctx);
+      const tasks = routeTasks(ctx, requests, config);
+      if (tasks.some((task) => task.isolation)) {
+        if (!await inWorkTree(ctx.cwd)) throw new Error("Worktree isolation requires the parent CWD to be inside a Git work tree.");
+        submissionSignal.throwIfAborted();
+        worktrees ??= openPool(ctx, config);
+      }
 
       submissionSignal.throwIfAborted();
       const scheduler = await getCoordinator();
@@ -1806,6 +1949,8 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           const done = scheduleTask(ctx, workers, queued, scheduler, task, id, {
             ...plans[index],
             jobResult,
+            worktrees,
+            onWorktreeBlocked: notifyWorktreeWaiters,
             onDependencyReady: () => {
               const blocker = pauseBlocker();
               if (blocker) for (const watcher of pauseWatchers) watcher(blocker);
@@ -1829,9 +1974,13 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           }).then((result) => {
             if (!sessionSignal.aborted) {
               recent.set(id, { result, pendingCollection: background });
+              if (result.worktree) notifyWorktreeWaiters();
               if (recent.size > DELEGATE_JOB_HISTORY_LIMIT) {
                 const oldest = recent.keys().next();
-                if (!oldest.done) recent.delete(oldest.value);
+                if (!oldest.done) {
+                  recent.delete(oldest.value);
+                  if (worktrees?.has(oldest.value)) void worktrees.release(oldest.value);
+                }
               }
             }
             if (background) {
@@ -1910,4 +2059,5 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       };
     },
   });
+  registerTasks();
 }

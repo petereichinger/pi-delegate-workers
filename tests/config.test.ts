@@ -11,6 +11,30 @@ import {
   parseFeatureFlags,
 } from "../extensions/config.ts";
 
+test("isolation settings validate and merge across scopes", () => {
+  assert.deepEqual(mergeDelegateConfigs([]).isolation, {
+    setupCommand: null, poolDir: null, initialPoolSize: 2, maxPoolSize: 8,
+    idleTimeoutMinutes: 60, resetRemove: [],
+  });
+  const global = decodeDelegateConfig({ isolation: {
+    setupCommand: "npm ci", poolDir: "/tmp/pool", initialPoolSize: 4,
+    maxPoolSize: 6, resetRemove: ["dist"],
+  } }).value;
+  const repo = decodeDelegateConfig({ isolation: {
+    setupCommand: null, initialPoolSize: 0, resetRemove: ["cache"],
+  } }).value;
+  assert.deepEqual(mergeDelegateConfigs([global, repo]).isolation, {
+    setupCommand: null, poolDir: "/tmp/pool", initialPoolSize: 0, maxPoolSize: 6,
+    idleTimeoutMinutes: 60, resetRemove: ["cache"],
+  });
+  assert.doesNotThrow(() => mergeDelegateConfigs([decodeDelegateConfig({ isolation: { initialPoolSize: 1, maxPoolSize: 1 } }).value]));
+  assert.throws(() => mergeDelegateConfigs([global, decodeDelegateConfig({ isolation: { maxPoolSize: 3 } }).value]), /initialPoolSize.*maxPoolSize/);
+  assert.deepEqual(decodeDelegateConfig({ isolation: { future: true } }).warnings, ["unknown isolation field ignored: future"]);
+  for (const isolation of [null, [], { setupCommand: 1 }, { poolDir: false }, { initialPoolSize: -1 }, { initialPoolSize: 0.5 }, { maxPoolSize: 0 }, { idleTimeoutMinutes: 0 }, { resetRemove: [1] }]) {
+    assert.throws(() => decodeDelegateConfig({ isolation }), /isolation/);
+  }
+});
+
 test("decodes and deeply merges profile overrides including null clears", () => {
   const global = decodeDelegateConfig({
     version: 1,

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { liveRoute } from "./model.ts";
 import { createWorkerCoordinator } from "../../extensions/coordinator.ts";
 import { scheduleTask } from "../../extensions/index.ts";
 import { createRpcUiDialogQueue } from "../../extensions/ui-dialog-queue.ts";
 
 const timeoutMs = 90_000;
-const model = process.env.PI_DELEGATE_LIVE_MODEL;
 const ctx = {
   cwd: process.cwd(),
   ui: { theme: { fg: (_color: string, text: string) => text }, setWidget: () => undefined },
@@ -19,6 +19,8 @@ const objectSchema = (properties: Record<string, unknown>) => ({
 });
 
 test("real reviewer agents receive distinct and correctly labelled artifacts", { timeout: 210_000 }, async (t) => {
+  const route = await liveRoute("artifacts");
+  t.diagnostic(`Model: ${route.model ?? "Pi default"}; thinking: ${route.thinkingLevel ?? "Pi default"}`);
   const coordinator = await createWorkerCoordinator({ maxActive: 3, maxLive: 4 });
   const workers = new Map<string, JobState>();
   const queued = new Map<string, JobState>();
@@ -27,8 +29,7 @@ test("real reviewer agents receive distinct and correctly labelled artifacts", {
   const controller = new AbortController();
   const launch = (id: string, task: Partial<Job> & Pick<Job, "task">, inputs: string[] = []) => {
     const job: Job = {
-      role: "reviewer", profile: "fast", modelSetSource: "none", tools: ["read"],
-      timeoutMs, ...(model ? { model } : {}), ...task,
+      ...route, role: "reviewer", tools: ["read"], timeoutMs, ...task,
     };
     const result = scheduleTask(ctx, workers, queued, coordinator, job, id, {
       signal: AbortSignal.any([controller.signal, t.signal]), uiDialogQueue, reportInputStatus: () => undefined,

@@ -7,7 +7,7 @@ import {
   routeTasks,
   selectAutomaticModelSet,
 } from "../extensions/index.ts";
-import { DEFAULT_FEATURES, type ResolvedDelegateConfig } from "../extensions/config.ts";
+import { DEFAULT_ISOLATION, DEFAULT_FEATURES, type ResolvedDelegateConfig } from "../extensions/config.ts";
 
 const config: ResolvedDelegateConfig = {
   version: 1,
@@ -20,6 +20,7 @@ const config: ResolvedDelegateConfig = {
   modelSets: {},
   parentModelRoutes: [],
   features: { ...DEFAULT_FEATURES },
+  isolation: { ...DEFAULT_ISOLATION, resetRemove: [] },
 };
 
 function contextWithModels() {

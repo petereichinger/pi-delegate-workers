@@ -9,7 +9,7 @@ import {
   judgeOutput,
   MAX_OUTPUT_SCHEMA_CHARS,
 } from "../extensions/structured-output.ts";
-import { DEFAULT_FEATURES } from "../extensions/config.ts";
+import { DEFAULT_ISOLATION, DEFAULT_FEATURES } from "../extensions/config.ts";
 import { emptyUsage } from "../extensions/rpc-worker.ts";
 import { createRpcUiDialogQueue } from "../extensions/ui-dialog-queue.ts";
 import { withEnvironment, featuresEnv } from "./tool-schema.test.ts";
@@ -84,6 +84,7 @@ const config = {
   modelSets: {},
   parentModelRoutes: [],
   features: { ...DEFAULT_FEATURES },
+  isolation: { ...DEFAULT_ISOLATION, resetRemove: [] },
 };
 
 function runStructured(responses: string[], outputSchema: unknown) {
