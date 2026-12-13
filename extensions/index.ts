@@ -2,6 +2,7 @@ import {
   getSupportedThinkingLevels,
   type Usage,
 } from "@earendil-works/pi-ai";
+import { createArbitrator, decideReviews, reviewSchema, type ReplicaDecision, type ReviewResult } from "./replicas.ts";
 import { inWorkTree } from "./worktree-git.ts";
 import { WorktreeSession } from "./worktree-session.ts";
 import type { WorktreeLease } from "./worktree.ts";
@@ -55,7 +56,7 @@ import {
   createRpcUiDialogQueue,
   type RpcUiDialogQueue,
 } from "./ui-dialog-queue.ts";
-import { createWorkerPause, type PauseStatus } from "./worker-pause.ts";
+import { createReviewPause, createWorkerPause, type PauseStatus } from "./worker-pause.ts";
 import { createWidgetRefresh, type WidgetRefresh } from "./widget-refresh.ts";
 import { WorkerInbox, type WorkerEvent } from "./worker-inbox.ts";
 import { ADVISOR_TIERS_ENV, ADVISOR_TOOL, inheritedAdvisorTiers, registerAdvisor, routeWorkerTiers } from "./advisor.ts";
@@ -84,6 +85,7 @@ import {
 } from "./structured-output.ts";
 
 type TaskRequest = {
+  replicas?: unknown;
   isolation?: unknown;
   task: string;
   role: WorkerRole;
@@ -101,6 +103,9 @@ type TaskRequest = {
 type ModelSetSource = "task" | "parent-model" | "default" | "none";
 
 type RoutedTask = {
+  replicas?: boolean;
+  alternate?: DelegateProfileConfig & { modelSet: string };
+  arbitrationTiers?: DelegateTierConfig[];
   isolation?: "worktree";
   task: string;
   timeoutMs?: number;
@@ -127,6 +132,7 @@ type WorkerState = {
   latestMessage: string;
   activeTools?: Map<string, { name: string; message: string }>;
   nestedLines?: string[];
+  children?: WorkerState[];
   abortController: AbortController;
   cancelRequested: boolean;
   waitingFor?: string[];
@@ -140,6 +146,7 @@ const DELEGATE_JOB_HISTORY_LIMIT = 50;
 const NO_FREE_WORKTREE = "no free worktree";
 
 type JobStatus = {
+  children?: JobStatus[];
   reason?: string;
   worktree?: string;
   changes?: WorktreeChanges;
@@ -186,7 +193,7 @@ type JobResultBase = {
   usage: Usage;
 };
 
-type DelegatedResult = JobResultBase & RoutedTask & ArtifactUsage & {
+type DelegatedResult = JobResultBase & RoutedTask & ArtifactUsage & Partial<ReplicaDecision> & {
   rawOutput: string;
   summaryOutput: string;
   data?: unknown;
@@ -223,21 +230,26 @@ const OPTION_FEATURES = {
   outputSchema: "structuredOutput",
   inputs: "artifacts",
   isolation: "worktree",
+  replicas: "replicas",
   delegate_apply: "worktree",
 } as const satisfies Record<string, FeatureName>;
 
 function disabledOptionError(option: string): Error | undefined {
   const feature = OPTION_FEATURES[option as keyof typeof OPTION_FEATURES];
   if (feature === undefined || getFeatures()[feature]) return undefined;
-  const action = option === "outputSchema" || option === "inputs" || option === "isolation" ? "Remove it from the task" : "Remove it from the tool list";
+  const action = option === "outputSchema" || option === "inputs" || option === "isolation" || option === "replicas" ? "Remove it from the task" : "Remove it from the tool list";
   return new Error(`${option} is disabled (features.${feature}). ${action} or enable features.${feature}.`);
+}
+
+function configuredTools() {
+  return process.env.PI_DELEGATE_TOOLS?.split(",").map((tool) => tool.trim()).filter(Boolean);
 }
 
 function getWorkerTools(canConsult: boolean, role: WorkerRole, isolated: boolean): string[] {
   const features = getFeatures();
   const canDelegate = features.nesting && getDepth() === 0;
   const canManageWorktrees = canDelegate && features.worktree && !isolated;
-  const configured = process.env.PI_DELEGATE_TOOLS?.split(",").map((tool) => tool.trim()).filter(Boolean);
+  const configured = configuredTools();
   for (const tool of configured ?? []) {
     const disabled = disabledOptionError(tool);
     if (disabled) throw disabled;
@@ -368,11 +380,18 @@ export function routeTasks(
 
     const { profileConfig, higherTiers } = resolveWorkerProfile(config, modelSet, profile);
     const readOnly = WORKER_ROLE_POLICY[role].workspace === "read";
-    for (const option of ["outputSchema", "inputs", "isolation"] as const) {
+    for (const option of ["outputSchema", "inputs", "isolation", "replicas"] as const) {
       if (request[option] !== undefined) {
         const disabled = disabledOptionError(option);
         if (disabled) throw disabled;
       }
+    }
+    if (request.replicas !== undefined && typeof request.replicas !== "boolean") {
+      throw new Error("replicas must be a boolean.");
+    }
+    if (request.replicas) {
+      if (!readOnly) throw new Error("Redundant reviews require the reviewer or investigator role.");
+      if (getDepth() !== 0) throw new Error("Redundant reviews require a top-level task.");
     }
     if (request.isolation !== undefined) {
       if (request.isolation !== "worktree") throw new Error('isolation must be "worktree".');
@@ -439,6 +458,23 @@ export function routeTasks(
       }
     }
 
+    if (request.replicas) {
+      routed.replicas = true;
+      for (const name of Object.keys(config.modelSets)) {
+        if (name === modelSet) continue;
+        const { profileConfig: alternate } = resolveWorkerProfile(config, name, profile);
+        if (!alternate.model || alternate.model === routed.model) continue;
+        const separator = alternate.model.indexOf("/");
+        const model = ctx.modelRegistry.find(alternate.model.slice(0, separator), alternate.model.slice(separator + 1));
+        if (!model || (alternate.thinkingLevel && !getSupportedThinkingLevels(model).includes(alternate.thinkingLevel))) continue;
+        routed.alternate = { modelSet: name, model: alternate.model, thinkingLevel: alternate.thinkingLevel };
+        break;
+      }
+      const globalTools = configuredTools();
+      if (advisorEnabled && !request.tools && (!globalTools?.length || globalTools.includes(ADVISOR_TOOL))) {
+        routed.arbitrationTiers = higherTiers;
+      }
+    }
     return inputs === undefined ? routed : { ...routed, inputs };
   });
 }
@@ -547,7 +583,13 @@ const RESULT_SEPARATOR = "\n\n---\n\n";
 const RESULT_OUTPUT_PREVIEW_ROWS = 3;
 type ResultOutputRange = { start: number; end: number };
 type ResultRenderDetails = { outputRanges?: ResultOutputRange[] };
-type WaitResultDetails = ResultRenderDetails & { ids: string[]; pendingIds?: string[]; skippedIds?: string[]; events?: WorkerEvent[] };
+type ReviewDetails = Pick<ReplicaDecision, "outcome" | "verdict" | "reviews" | "arbitration" | "usage"> & { id: string };
+function reviewDetails(result: JobResult): ReviewDetails | undefined {
+  const { id, outcome, verdict, reviews, arbitration, usage } = result;
+  return outcome && verdict && reviews ? { id, outcome, verdict, reviews, arbitration, usage } : undefined;
+}
+
+type WaitResultDetails = ResultRenderDetails & { reviewGroups?: ReviewDetails[]; ids: string[]; pendingIds?: string[]; skippedIds?: string[]; events?: WorkerEvent[] };
 
 function formatResults(results: JobResult[]): { text: string; outputRanges: ResultOutputRange[] } {
   let text = "";
@@ -637,7 +679,10 @@ function compactStatusText(text: string): string {
 }
 
 export function activeJobStatus(state: WorkerState): JobStatus {
-  const base = { id: state.id, role: state.role, label: compactStatusText(state.task) };
+  const base = {
+    id: state.id, role: state.role, label: compactStatusText(state.task),
+    ...(state.children ? { children: state.children.map(activeJobStatus) } : {}),
+  };
   if (state.cancelRequested) return { ...base, status: "cancelling" };
   if (state.pause?.status) return { ...base, status: state.pause.status };
   if (state.waitingForReply) return { ...base, status: "waiting for reply" };
@@ -680,7 +725,7 @@ export function formatWorkerDisplayLines(
 }
 
 export function formatWorkerWidgetLines(
-  states: Array<Pick<WorkerState, "id" | "task" | "role" | "profile" | "status" | "latestMessage" | "nestedLines" | "pause" | "waitingForReply">>,
+  states: Array<Pick<WorkerState, "id" | "task" | "role" | "profile" | "status" | "latestMessage" | "nestedLines" | "children" | "pause" | "waitingForReply">>,
   fg: (color: (typeof WORKER_STATE_STYLES)[WorkerUiState]["fg"], text: string) => string,
 ): string[] {
   return states
@@ -698,7 +743,8 @@ export function formatWorkerWidgetLines(
         : pauseStatus === "paused" ? "Paused"
         : pauseStatus === "resuming" ? "Resuming: waiting for an active slot"
         : worker.waitingForReply ? "Waiting for parent reply" : worker.latestMessage;
-      return [...formatWorkerDisplayLines(label, worker.task, activity), ...(worker.nestedLines ?? [])];
+      const children = worker.children ? formatWorkerWidgetLines([...worker.children], fg).map((line) => "  " + line) : [];
+      return [...formatWorkerDisplayLines(label, worker.task, activity), ...children, ...(worker.nestedLines ?? [])];
     });
 }
 
@@ -990,6 +1036,94 @@ export async function runTask(
   }
 }
 
+type GroupOptions = Parameters<typeof runTask>[4] & {
+  coordinator: WorkerCoordinator;
+  state: WorkerState;
+  workerToken: string;
+  signal: AbortSignal;
+  pi?: ExtensionAPI;
+};
+
+async function runReviewGroup(
+  ctx: ExtensionContext, workers: Map<string, WorkerState>, task: RoutedTask, id: string, options: GroupOptions,
+): Promise<DelegatedResult> {
+  const started = Date.now();
+  const { coordinator, state, workerToken } = options;
+  const deadline = new AbortController();
+  const timeout = new Error(`Job ${id} timed out after ${task.timeoutMs} ms.`);
+  const signal = AbortSignal.any([options.signal, deadline.signal]);
+  const timer = task.timeoutMs === undefined ? undefined : setTimeout(() => deadline.abort(timeout), task.timeoutMs);
+  const children = [1, 2].map((index): WorkerState => ({
+    id: `${id}.${index}`, task: task.task, role: task.role, profile: task.profile,
+    status: "queued", latestMessage: "Waiting for an active slot",
+    abortController: new AbortController(), cancelRequested: false,
+  }));
+  const refresh = () => options.widgetRefresh ? options.widgetRefresh.immediate(ctx) : refreshUi(ctx, workers);
+  state.children = children;
+  state.status = "working";
+  state.latestMessage = "Running independent reviews";
+  workers.set(id, state);
+  if (options.background) state.pause = createReviewPause(children);
+  const reviewWorkers = new Map<string, WorkerState>();
+  const widgetRefresh = options.widgetRefresh ?? createWidgetRefresh<ExtensionContext>(refresh);
+  refresh();
+  const review = async (child: WorkerState, index: number): Promise<ReviewResult> => {
+    const route = index === 1 && task.alternate ? task.alternate : task;
+    let slot;
+    try {
+      slot = await coordinator.acquire(signal, 2, workerToken);
+      const childSignal = AbortSignal.any([signal, slot.signal]);
+      // A lease can arrive while a sibling is still completing the pause handshake.
+      while (state.pause?.status) {
+        childSignal.throwIfAborted();
+        await state.pause.pending;
+      }
+      childSignal.throwIfAborted();
+      const completed = await runTask(ctx, reviewWorkers, {
+        ...task, model: route.model, thinkingLevel: route.thinkingLevel, modelSet: route.modelSet,
+        timeoutMs: undefined, outputSchema: reviewSchema(task.outputSchema),
+      }, child.id, {
+        ...options, state: child, signal: childSignal, workerToken: slot.token,
+        widgetRefresh,
+        onPauseChange: () => options.onPauseChange?.(id, state.pause?.status),
+      });
+      const { ok, output, usage, data, dataError } = completed;
+      return { id: child.id, model: route.model, ok, output, usage, data, dataError };
+    } catch (error) {
+      child.status = signal.aborted ? "cancelled" : "error";
+      child.latestMessage = error instanceof Error ? error.message : String(error);
+      return { id: child.id, model: route.model, ok: false, output: child.latestMessage, usage: emptyUsage() };
+    } finally {
+      child.pause = undefined;
+      slot?.release();
+      refresh();
+    }
+  };
+  try {
+    const results = await Promise.all(children.map(review));
+    state.pause = undefined;
+    const arbitrate = options.pi && task.arbitrationTiers && options.features?.advisor !== false && !signal.aborted
+      ? createArbitrator(options.pi, ctx, task.arbitrationTiers, results.map((result) => result.model), signal)
+      : undefined;
+    const decision = await decideReviews(task.task, results, task.outputSchema, arbitrate && (async (prompt, reviews) => {
+      state.latestMessage = "Arbitrating conflicting verdicts";
+      refresh();
+      await resumeWorkerSlot(coordinator.endpoint, workerToken, signal);
+      return arbitrate(prompt, reviews);
+    }));
+    const timedOut = signal.aborted && signal.reason === timeout;
+    const cancelled = signal.aborted && !timedOut;
+    const output = timedOut ? timeout.message : cancelled ? `Job ${id} was cancelled.` : decision.output;
+    return {
+      ...task, id, ...decision, ok: !signal.aborted && decision.outcome !== "unresolved", timedOut, cancelled,
+      rawOutput: "", summaryOutput: output, output, durationMs: Date.now() - started,
+    };
+  } finally {
+    clearTimeout(timer);
+    if (!options.widgetRefresh) widgetRefresh.cancel();
+  }
+}
+
 export async function scheduleTask(
   ctx: ExtensionContext,
   workers: Map<string, WorkerState>,
@@ -1009,6 +1143,7 @@ export async function scheduleTask(
     depth?: number;
     parentToken?: string;
     features?: FeatureFlags;
+    pi?: ExtensionAPI;
     dependencies?: string[];
     worktrees?: WorktreeSession;
     onWorktreeBlocked?: () => void;
@@ -1077,15 +1212,18 @@ export async function scheduleTask(
       updateWidget();
       options.onDependencyReady?.();
     }
-    const slot = await coordinator.acquire(signal, options.depth ?? 1, options.parentToken);
+    const slot = task.replicas
+      ? await coordinator.acquireGroup(signal)
+      : await coordinator.acquire(signal, options.depth ?? 1, options.parentToken);
     const queueWaitMs = Date.now() - startedWaiting;
     queued.delete(id);
     try {
       if (signal.aborted || slot.signal.aborted) throw new Error("Active slot request cancelled");
       const taskSignal = AbortSignal.any([signal, slot.signal]);
       const artifacts = resolved && inputs.length ? buildArtifacts(inputs, resolved.sources) : undefined;
-      const completed = await runTask(ctx, workers, task, id, {
-        ...options, state, worktree: lease?.path, coordinatorEndpoint: coordinator.endpoint,
+      const run = task.replicas ? runReviewGroup : runTask;
+      const completed = await run(ctx, workers, task, id, {
+        ...options, coordinator, state, worktree: lease?.path, coordinatorEndpoint: coordinator.endpoint,
         dependencyNote: resolved?.note, artifactBlocks: artifacts?.blocks,
         workerDepth: options.depth ?? 1, workerToken: slot.token,
         features: options.features, signal: taskSignal,
@@ -1174,6 +1312,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
   const inheritedCoordinator: WorkerCoordinator | undefined = inheritedEndpoint ? {
     endpoint: inheritedEndpoint,
     acquire: (signal, childDepth, parentToken) => acquireWorkerSlot(inheritedEndpoint, signal, childDepth, parentToken),
+    acquireGroup: async () => { throw new Error("Redundant reviews require a top-level task."); },
     close: async () => undefined,
   } : undefined;
   const getCoordinator = () => inheritedCoordinator
@@ -1262,7 +1401,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           customType: result ? "delegate-job-result" : "delegate-worker-events",
           content: batch.map(eventText).join("\n\n"),
           display: true,
-          details: result ? { id: result.id, ...(result.worktree ? { worktree: result.worktree, changes: result.changes } : {}), status: resultStatus(result), usage: result.usage, outputRanges: formatResults([result]).outputRanges } : { events: batch },
+          details: result ? { id: result.id, ...reviewDetails(result), ...(result.worktree ? { worktree: result.worktree, changes: result.changes } : {}), status: resultStatus(result), usage: result.usage, outputRanges: formatResults([result]).outputRanges } : { events: batch },
         }, { triggerTurn, ...(triggerTurn ? { deliverAs: "steer" as const } : {}) });
       };
       if (active && !stopped) {
@@ -1355,6 +1494,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     },
   });
   let offeredIsolation = canIsolate();
+  let offeredReplicas = getFeatures().replicas;
   pi.on("session_start", async (_event, ctx) => {
     await stopJobs();
     lifetime = new AbortController();
@@ -1365,10 +1505,11 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       const loaded = await delegateConfigLoader.load(ctx);
       if (!inheritedEndpoint) {
         sessionFeatures = loaded.config.features;
-        if (offeredIsolation !== canIsolate()) {
+        if (offeredIsolation !== canIsolate() || offeredReplicas !== getFeatures().replicas) {
+          if (!offeredIsolation && canIsolate()) registerApply();
           offeredIsolation = canIsolate();
+          offeredReplicas = getFeatures().replicas;
           registerTasks();
-          if (offeredIsolation) registerApply();
         }
         syncTool(pi, ADVISOR_TOOL, getFeatures().advisor);
         syncTool(pi, "delegate_apply", offeredIsolation);
@@ -1768,7 +1909,9 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
         skipped.add(id);
         return false;
       });
-      const { text, outputRanges } = formatResults(resultIds.map((id) => completed.get(id)!));
+      const results = resultIds.map((id) => completed.get(id)!);
+      const { text, outputRanges } = formatResults(results);
+      const reviewGroups = results.flatMap((result) => reviewDetails(result) ?? []);
       const returned = new Set(resultIds);
       inbox.take(returned, isTerminal);
       for (const id of resultIds) {
@@ -1785,12 +1928,17 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
       ];
       return {
         content: [{ type: "text", text: [text, ...footer].filter(Boolean).join("\n\n") || "No active delegate jobs." }],
-        details: { ids: resultIds, outputRanges, ...(any || events.length ? { pendingIds } : {}), ...(skippedIds.length ? { skippedIds } : {}), ...(events.length ? { events } : {}) },
+        details: { ids: resultIds, outputRanges, ...(reviewGroups.length ? { reviewGroups } : {}), ...(any || events.length ? { pendingIds } : {}), ...(skippedIds.length ? { skippedIds } : {}), ...(events.length ? { events } : {}) },
       };
     },
   });
 
   const taskSchema = () => Type.Object({
+    ...(depth === 0 && getFeatures().replicas ? {
+      replicas: Type.Optional(Type.Boolean({
+        description: "Run two independent reviews (reviewer or investigator only). Prefer different models. Arbitrate conflicting verdicts with an advisor if available. Costs two reviews plus possible arbitration.",
+      })),
+    } : {}),
     ...(canIsolate() ? {
       isolation: Type.Optional(Type.Literal("worktree", {
         description: "Run an implementer or builder in a detached Git worktree at HEAD. Inspect the result, then use delegate_apply or delegate_cancel to release it.",
@@ -1948,6 +2096,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
           const id = ids[index]!;
           const done = scheduleTask(ctx, workers, queued, scheduler, task, id, {
             ...plans[index],
+            pi,
             jobResult,
             worktrees,
             onWorktreeBlocked: notifyWorktreeWaiters,

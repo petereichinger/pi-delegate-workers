@@ -21,8 +21,8 @@ Build order: features, structured results, task dependencies, artifact handoff, 
 | 2 | Structured results | `0.23.0` | Done. The result field is `data`, not `output`. See [Deviations](#deviations-in-step-1). |
 | 3 | Task dependencies | `0.24.0` | Done. |
 | 4 | Artifact handoff | `0.25.0` | Done. See [live tests and 0.25.1 fixes](artifact-labels.md). |
-| 5 | Worktree isolation with the pool | `0.26.0` | Done. Only `replicas` remains reserved. |
-| 6 | Redundant reviews | — | Not started. |
+| 5 | Worktree isolation with the pool | `0.26.0` | Done. |
+| 6 | Redundant reviews | `0.27.0` | Done. |
 
 ## Features
 
@@ -408,7 +408,7 @@ Use a temporary Git repository per test in `tests/worktree.test.ts`. Use a contr
 
 ## Redundant reviews
 
-A read-only task can run more than once, with a different model set for each run. One comparison then reports the agreement.
+Set `replicas: true` to run two independent reviews. Only a disagreement triggers an arbitration call.
 
 ```json
 {
@@ -416,53 +416,45 @@ A read-only task can run more than once, with a different model set for each run
     "task": "Review the authentication change for security problems",
     "role": "reviewer",
     "profile": "deep",
-    "replicas": [{}, { "modelSet": "diverse" }],
+    "replicas": true,
     "timeoutMs": 1800000
   }]
 }
 ```
 
-### Input
+### Input and routing
 
-- `replicas`: an array of 1 to 3 entries. Each entry has an optional `modelSet`. An entry without `modelSet` uses the model set of the task.
-- `replicas` is valid only for `investigator` and `reviewer`.
-- `replicas` is not valid in a nested call at depth two.
+- Omit `replicas` or set it to `false` for normal execution. The option requires `features.replicas`, off by default. Only top-level `investigator` and `reviewer` tasks can enable it.
+- Run the first review with normal task routing. For the second, use the same profile and prefer another configured model set that resolves to a different model. Compare provider and model ID, not set names. If none qualifies, run a separate session with the first model.
+- Give both reviewers the same task, context, and inputs. Neither sees the other's work.
 
-### Run
+### Execution
 
-- The parent job (`w5`) is a container. It takes one live slot and no active slot. Its state is `working` while the replicas run.
-- Each entry becomes a child job (`w5.1`, `w5.2`, …) with its own active slot, model set, investigation, and synthesis. The child jobs use the existing nested-job grouping in the widget and in `delegate_status`.
-- `timeoutMs` covers all replicas and the comparison.
-- Cancel and pause of the parent job apply to all replicas, with the existing descendant behavior.
-- `outputSchema` applies to each replica.
+- The parent job (`w5`) holds one live slot and no active slot while the reviews run. Show it as `working`. Group children `w5.1` and `w5.2` under it in the widget and `delegate_status`.
+- Each child uses its own active slot. Run them in parallel when capacity permits. Parent pause, resume, and cancellation apply to both children. One `timeoutMs` covers both reviews and arbitration.
+- Require an internal structured result with a verdict (`approve`, `request-changes`, or `inconclusive`) and supporting findings. This internal format does not require the public structured output feature. If the task supplies `outputSchema`, validate each reviewer's additional `data` against it separately. Do not require the caller's schema to include a verdict.
 
-### Comparison
+### Decision
 
-When all replicas are terminal, the extension makes one tool-free model call. It uses the model and thinking level of the parent job. The prompt contains the task and each replica result. It returns:
-
-- `agreements`: points on which all replicas agree.
-- `disagreements`: points on which they differ, with the replica ID for each position.
-- `openQuestions`: points that need a decision by the parent or the user.
-
-With structured outputs, the comparison also lists the fields where the values differ.
-
-The comparison is skipped when fewer than two replicas succeeded.
+1. If either review fails or lacks a valid internal result, return `unresolved` with an `inconclusive` verdict. Do not arbitrate a missing review.
+2. Compare the two verdicts in code. Matching verdicts give `agreed`, including two `inconclusive` verdicts. Preserve both sets of findings even when they differ. Agreement applies only to the verdict. No comparison call is needed.
+3. For different verdicts, reuse advisor routing for one tool-free arbitration call. Prefer a higher tier in the first reviewer's model set, favoring a model distinct from both reviewers. Fall back to the configured parent advisor if no higher tier is eligible. Respect `features.advisor` and applicable tool restrictions. Never escalate recursively.
+4. Give the arbitrator the task and both reviews. Require a verdict and rationale that addresses the disagreement. Return `arbitrated` on a valid decision. If consultation is disabled, unavailable, or fails, return `unresolved` with an `inconclusive` verdict and the reason. Parent cancellation and timeout remain terminal.
 
 ### Result
 
-- `outputs`: one entry per replica: `id`, `model`, `ok`, the text result, the structured output if present, and usage.
-- `consensus`: the comparison text.
-- `failedReplicas`: the IDs of replicas that did not succeed.
-- The top-level text result is the comparison text. Usage is the sum of all replicas and the comparison.
-- `ok` is `true` when at least two replicas succeeded and the comparison ran.
+- `outcome`: `agreed`, `arbitrated`, or `unresolved`.
+- `verdict`: `approve`, `request-changes`, or `inconclusive`.
+- `reviews`: both results in child ID order, including model, status, verdict, findings, optional structured data or validation error, failure details, and usage.
+- `arbitration`: advisor model, decision, rationale, and usage when available.
+- `usage`: sum of both reviews and any arbitration, counted once.
+- The text result includes the outcome, verdict, findings from both reviewers, and any rationale or reason the decision is unresolved.
 
-### Cost
+### Cost and tests
 
-Tokens multiply by the number of replicas, and the comparison adds one call. This is why the flag is off by default. The README says to use replicas for decisions with a high cost of error, such as a security review.
+Document the cost of two reviews and at most one arbitration call in the README. Explain that automatic selection can send task context and findings to another provider.
 
-### Tests
-
-A new `tests/replicas.test.ts`: child IDs and grouping, model set per entry, slot accounting for the parent and children, the comparison prompt and result, fewer than two successes, structured comparison, the deadline across replicas, cancel and pause, and each rejection.
+In `tests/replicas.test.ts`, cover flag and input validation, distinct-model selection and fallback, independent sessions, child grouping and slot limits, pause/resume, cancellation, deadline expiry, and usage. Check that matching verdicts and failed reviews make no arbitration call, disagreement makes at most one, and disabled or failed arbitration preserves both reviews. Test internal verdict validation with and without a caller schema.
 
 ## Documentation
 

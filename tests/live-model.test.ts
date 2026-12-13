@@ -7,8 +7,10 @@ test("live model overrides are independent and take priority over the shared ove
   const env = {
     PI_DELEGATE_LIVE_MODEL: "provider/shared",
     PI_DELEGATE_LIVE_ARTIFACTS_MODEL: "provider/reviewer",
+    PI_DELEGATE_LIVE_REPLICAS_MODEL: "provider/replica",
     PI_DELEGATE_LIVE_WORKTREE_MODEL: "provider/builder",
   };
+  assert.equal((await liveRoute("replicas", env)).model, "provider/replica");
   assert.equal((await liveRoute("artifacts", env)).model, "provider/reviewer");
   assert.equal((await liveRoute("worktree", env)).model, "provider/builder");
   env.PI_DELEGATE_LIVE_WORKTREE_MODEL = " ";

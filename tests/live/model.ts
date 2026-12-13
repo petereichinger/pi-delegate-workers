@@ -3,7 +3,7 @@ import { resolveWorkerProfile, selectAutomaticModelSet, type scheduleTask } from
 
 type LiveRoute = Pick<Parameters<typeof scheduleTask>[4], "profile" | "modelSet" | "modelSetSource" | "model" | "thinkingLevel">;
 
-export async function liveRoute(suite: "artifacts" | "worktree", env = process.env): Promise<LiveRoute> {
+export async function liveRoute(suite: "artifacts" | "worktree" | "replicas", env = process.env): Promise<LiveRoute> {
   const profile = "fast";
   for (const key of [`PI_DELEGATE_LIVE_${suite.toUpperCase()}_MODEL`, "PI_DELEGATE_LIVE_MODEL"]) {
     const model = env[key]?.trim();

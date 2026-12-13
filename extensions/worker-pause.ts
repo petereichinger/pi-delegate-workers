@@ -10,6 +10,35 @@ type PauseCycle = {
   resume: () => void;
 };
 
+type WorkerPause = ReturnType<typeof createWorkerPause>;
+
+export function createReviewPause(children: { pause?: WorkerPause; status: string }[]): WorkerPause {
+  const running = () => children.flatMap((child) => child.pause && !["done", "cancelled", "error"].includes(child.status) ? [child.pause] : []);
+  return {
+    get status() {
+      const statuses = running().map((pause) => pause.status);
+      if (statuses.includes("pausing")) return "pausing";
+      if (statuses.includes("resuming")) return "resuming";
+      return statuses.includes("paused") ? "paused" : undefined;
+    },
+    get pending() {
+      const waits = running().flatMap((pause) => pause.pending ? [pause.pending] : []);
+      return waits.length ? Promise.allSettled(waits).then(() => undefined) : undefined;
+    },
+    pause() {
+      const active = running();
+      if (!active.length) throw new Error("No running reviews to pause.");
+      for (const pause of active) pause.pause();
+      return this.status!;
+    },
+    resume() {
+      if (this.status === "pausing") throw new Error("Job must be paused before it can resume.");
+      for (const pause of running()) if (pause.status) pause.resume();
+      return this.status === "resuming" ? "resuming" : undefined;
+    },
+  };
+}
+
 export function createWorkerPause(
   worker: RpcWorker,
   endpoint: string,

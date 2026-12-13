@@ -24,6 +24,7 @@ The parent agent decides what to delegate from normal prompts. Each subagent run
 - progress text and current tool activity streamed from each subagent over RPC
 - per-subagent synthesis before returning results to the parent
 - optional per-task `outputSchema` for a validated JSON result
+- optional redundant reviews with two independent workers and arbitration on disagreement
 - subagent token and cost usage added to the parent session totals
 - default subagent tools include `codemode` and `tool_search`, plus `consult_advisor` where eligible and `delegate_tasks` for depth-one subagents; depth-two subagents cannot delegate; optional per-task tool subsets
 
@@ -141,7 +142,7 @@ The `features` object switches options on or off. Each value is a boolean, and t
 | `structuredOutput` | `true` | A task cannot use `outputSchema`. |
 | `artifacts` | `true` | A task cannot use `inputs`. |
 | `worktree` | `false` | A task cannot use `isolation`; `delegate_apply` is not available. |
-| `replicas` | `false` | Reserved for a planned task option. |
+| `replicas` | `false` | A task cannot enable redundant reviews with `replicas`. |
 
 A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. In the main session, the parameters of `delegate_tasks` are defined before the configuration is loaded, so a disabled task option can stay visible in the tool schema. The call is then rejected with the same message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
 
@@ -251,6 +252,38 @@ The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out
 - `output`: the synthesis text, which is the JSON for a matching result.
 
 Use `outputSchema` when the parent needs the result as data, for example a verdict, a list of findings, or a set of files. Leave it out for open-ended investigation, because a schema directs the subagent to the fields that the parent named in advance.
+
+### Redundant reviews
+
+Enable `features.replicas` in configuration to run two independent reviews of a task:
+
+```json
+{
+  "tasks": [{
+    "task": "Review the authentication change for security problems",
+    "role": "reviewer",
+    "profile": "deep",
+    "replicas": true,
+    "timeoutMs": 1800000
+  }]
+}
+```
+
+Only top-level `reviewer` and `investigator` tasks can enable `replicas`. Omit it or set it to `false` for a normal task. The first review uses normal model routing. The second prefers a configured model set that resolves the same profile to a different model; if none exists, it uses the first model in a separate session. Both receive the same task, context, and inputs, but do not see each other's work.
+
+Each review returns an internal verdict (`approve`, `request-changes`, or `inconclusive`) and findings.
+
+- **`agreed`**: The verdicts match. No advisor call is needed. Agreement applies to the verdict only: both sets of findings remain available.
+- **`arbitrated`**: The verdicts differ. One tool-free advisor call decides the result. The extension prefers a higher tier in the first reviewer's model set, favoring a model distinct from both reviewers, and falls back to the configured parent advisor. The advisor returns a verdict and rationale.
+- **`unresolved`**: A review failed, a verdict is invalid, or arbitration failed or was unavailable. The verdict is `inconclusive`.
+
+Disabling `features.advisor`, setting a per-task inspection tool list, or omitting `consult_advisor` from an explicit `PI_DELEGATE_TOOLS` list prevents arbitration. An unresolved job counts as a failure for dependencies. The `reviewGroups` field in `delegate_wait` details includes both reviews, any arbitration, and their combined usage.
+
+A supplied `outputSchema` applies separately to each review's additional data; it does not need to include the internal verdict. The deadline covers both reviews and any arbitration. Cancellation and pause apply to both reviews. The group holds one live slot. Each reviewer needs a live and an active slot. With only two live slots or one active slot the reviews run in sequence.
+
+Two reviews cost approximately twice one review, and a disagreement adds an advisor call. Automatic model selection and arbitration can send the task context and findings to a different provider. Use this option for decisions where the cost of an error justifies the extra calls.
+
+### Worker settings
 
 The extension passes the resolved settings to the worker process. A fork uses `--session` with the private snapshot instead of `--no-session`. If no model is passed on the CLI, Pi can restore a forked conversation's last model.
 
@@ -394,12 +427,12 @@ Finished results are available by ID for the last 50 jobs in the session. The to
 
 Run `npm test` and `npm run typecheck` for local checks. Neither starts real agents.
 
-Run **`npm run test:live`** manually from the checkout to test artifact handoff with real reviewers and worktree isolation with a real builder. The builder edits two files in a temporary Git repository. The test checks that the parent stays clean until selective apply, that changes remain unstaged, and that release resets the slot. This uses model credits. It requires an authenticated `pi` on PATH (or `PI_DELEGATE_PI_BIN`). The suite uses the local scheduler and formatter, not a globally installed copy of this extension.
+Run **`npm run test:live`** manually from the checkout to test artifact handoff, redundant reviews, and worktree isolation. The replica test runs two reviewers on the same model and checks their verdicts and structured data without arbitration. The builder edits two files in a temporary Git repository. The test checks that the parent stays clean until selective apply, that changes remain unstaged, and that release resets the slot. This uses model credits. It requires an authenticated `pi` on PATH (or `PI_DELEGATE_PI_BIN`). The suite uses the local scheduler and formatter, not a globally installed copy of this extension.
 
 Live tests select the first available model in this order:
 
-1. `PI_DELEGATE_LIVE_ARTIFACTS_MODEL` or `PI_DELEGATE_LIVE_WORKTREE_MODEL` for the specific test.
-2. `PI_DELEGATE_LIVE_MODEL` for both tests.
+1. `PI_DELEGATE_LIVE_ARTIFACTS_MODEL`, `PI_DELEGATE_LIVE_REPLICAS_MODEL`, or `PI_DELEGATE_LIVE_WORKTREE_MODEL` for the specific test.
+2. `PI_DELEGATE_LIVE_MODEL` for all live tests.
 3. The global delegate configuration's `fast` profile, including its thinking level and any `defaultModelSet` override. There is no parent model for routing.
 4. Pi's default model.
 
@@ -417,7 +450,7 @@ One producer returns valid JSON, one gets an impossible schema, and one intentio
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
 - `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). Non-isolated depth-one workers that can delegate also get `delegate_apply` and `delegate_cancel` when `features.worktree` is enabled. An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
-- `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting)
+- `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting or redundant reviews)
 - `PI_DELEGATE_EXTRA_ARGS` — additional CLI arguments for write roles; read-only roles only accept `--offline` from this setting
 - `PI_DELEGATE_WORKTREE` — absolute slot path set for setup and isolated workers, including nested jobs. Do not set it manually.
 - `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH`, `PI_DELEGATE_FEATURES`, `PI_DELEGATE_ADVISOR_TIERS` — internal: inherited by workers to use the parent's coordinator and feature flags; do not set them manually

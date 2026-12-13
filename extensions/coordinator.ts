@@ -9,6 +9,7 @@ export type WorkerSlot = { signal: AbortSignal; token: string; release(): void }
 export type WorkerCoordinator = {
   endpoint: string;
   acquire(signal?: AbortSignal, depth?: number, parentToken?: string): Promise<WorkerSlot>;
+  acquireGroup(signal: AbortSignal): Promise<WorkerSlot>;
   close(): Promise<void>;
 };
 
@@ -18,11 +19,12 @@ type Lease = {
   token: string;
   depth: number;
   parent?: Lease;
+  group?: boolean;
   active: boolean;
   pendingResume?: Socket;
   mailSockets: Set<Socket>;
 };
-type Request = { socket: Socket; depth: number; parent?: Lease; resume?: Lease };
+type Request = { socket: Socket; depth: number; parent?: Lease; group?: boolean; resume?: Lease };
 
 const CONTROL_LINE_LIMIT = 128;
 export const WORKER_MESSAGE_LIMIT = 4000;
@@ -217,8 +219,9 @@ export async function createWorkerCoordinator(limits: {
         if (request.socket.destroyed) return false;
         if (request.resume) return leases.has(request.resume.token);
         if (request.parent ? manualHolds.has(request.parent) : manualHolds.size > 0) return false;
+        if (request.parent?.group && [...manualHolds].some((held) => held.parent === request.parent)) return false;
         if (leases.size >= limits.maxLive) return false;
-        if (request.depth === 1 && maxDepth === 2 && liveRootCount() >= limits.maxLive - 1) return false;
+        if (request.depth === 1 && (maxDepth === 2 || request.group) && liveRootCount() >= limits.maxLive - 1) return false;
         return !request.parent || leases.has(request.parent.token);
       });
       if (index < 0) break;
@@ -235,11 +238,12 @@ export async function createWorkerCoordinator(limits: {
           token: randomUUID(),
           depth: request.depth,
           parent: request.parent,
-          active: true,
+          group: request.group,
+          active: !request.group,
           mailSockets: new Set(),
         };
         leases.set(lease.token, lease);
-        active++;
+        if (lease.active) active++;
         request.socket.write(`granted ${lease.token}\n`);
       }
     }
@@ -268,10 +272,13 @@ export async function createWorkerCoordinator(limits: {
         return;
       }
       const parts = buffer.trim().split(" ");
-      if (parts[0] === "acquire") {
+      if (parts[0] === "group" && parts.length === 1 && limits.maxLive >= 2) {
+        queue.push({ socket, depth: 1, group: true });
+        drain();
+      } else if (parts[0] === "acquire") {
         const depth = Number(parts[1]);
         const parent = parts[2] ? leases.get(parts[2]) : undefined;
-        if (!Number.isInteger(depth) || depth < 1 || depth > maxDepth ||
+        if (!Number.isInteger(depth) || depth < 1 || depth > (parent?.group ? 2 : maxDepth) ||
           (depth === 1 && (parts.length !== 2)) ||
           (depth > 1 && (!parent || parent.depth + 1 !== depth || parts.length !== 3))) {
           socket.end("invalid request\n"); return;
@@ -280,7 +287,7 @@ export async function createWorkerCoordinator(limits: {
         drain();
       } else if (parts[0] === "yield" || parts[0] === "pause" || parts[0] === "resume") {
         const lease = parts.length === 2 ? leases.get(parts[1]!) : undefined;
-        if (!lease || (parts[0] === "pause" && lease.depth !== 1) ||
+        if (!lease || (parts[0] === "pause" && lease.depth !== 1 && !lease.parent?.group) ||
           ((parts[0] === "yield" || parts[0] === "pause") && !lease.active) ||
           (parts[0] === "resume" && (lease.active || lease.pendingResume))) {
           socket.end("invalid request\n"); return;
@@ -324,6 +331,9 @@ export async function createWorkerCoordinator(limits: {
   return {
     endpoint,
     acquire: (signal, depth = 1, parentToken) => acquireWorkerSlot(endpoint, signal, depth, parentToken),
+    acquireGroup: (signal) => limits.maxLive < 2
+      ? Promise.reject(new Error("Redundant reviews require at least two live worker slots."))
+      : connectCommand(endpoint, "group", signal),
     async close() {
       if (closing) return;
       closing = true;

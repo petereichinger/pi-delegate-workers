@@ -119,6 +119,59 @@ test("worktree gates the task schema, apply tool, and write roles", () => {
   }, { worktree: true });
 });
 
+test("replicas requires the feature and a top-level read-only role", () => {
+  const request = { task: "inspect", role: "reviewer" as const, replicas: true };
+  const ctx = {} as any;
+  const schema = () => registeredTool().parameters.properties.tasks.items.properties.replicas;
+  withWorkerEnvironment(0, undefined, () => {
+    assert.equal(schema(), undefined);
+    assert.throws(() => routeTasks(ctx, [request], config), /features.replicas/);
+  });
+  withWorkerEnvironment(1, undefined, () => {
+    assert.equal(schema(), undefined);
+    assert.throws(() => routeTasks(ctx, [request], config), /top-level/);
+  }, { replicas: true });
+  withWorkerEnvironment(0, undefined, () => {
+    assert.equal(Check(schema(), true), true);
+    assert.equal(Check(schema(), [{}]), false);
+    assert.throws(() => routeTasks(ctx, [{ ...request, replicas: 2 }], config), /boolean/);
+    for (const role of ["builder", "implementer"] as const) {
+      assert.throws(() => routeTasks(ctx, [{ ...request, role }], config), /reviewer or investigator/);
+      assert.equal(routeTasks(ctx, [{ ...request, role, replicas: false }], config)[0]?.replicas, undefined);
+    }
+    const [task] = routeTasks(ctx, [{ ...request, role: "investigator" }], config);
+    assert.equal(task?.replicas, true);
+    assert.equal(task?.alternate, undefined);
+    assert.deepEqual(task?.arbitrationTiers, []);
+    assert.equal(routeTasks(ctx, [{ ...request, tools: ["read"] }], config)[0]?.arbitrationTiers, undefined);
+  }, { replicas: true, structuredOutput: false });
+  withWorkerEnvironment(0, "read", () => {
+    assert.equal(routeTasks(ctx, [request], config)[0]?.arbitrationTiers, undefined);
+  }, { replicas: true });
+});
+
+test("replicas skip identical and unavailable alternatives and use the first reviewer's advisor tiers", () => {
+  const ctx = { modelRegistry: { find: (_provider: string, id: string) => id !== "missing" ? { id } : undefined } } as any;
+  const sets = {
+    primary: { profiles: { balanced: { model: "test/a" }, deep: { model: "test/expert" } } },
+    same: { profiles: { balanced: { model: "test/a" } } },
+    unavailable: { profiles: { balanced: { model: "test/missing" } } },
+    different: { profiles: { balanced: { model: "other/a" } } },
+  };
+  const route = () => routeTasks(ctx, [{ task: "inspect", role: "reviewer", replicas: true, modelSet: "primary" }], {
+    ...config, modelSets: sets,
+  })[0]!;
+  withWorkerEnvironment(0, undefined, () => {
+    assert.equal(route().model, "test/a");
+    assert.equal(route().alternate?.model, "other/a");
+    assert.equal(route().alternate?.modelSet, "different");
+    assert.equal(route().arbitrationTiers?.[0]?.model, "test/expert");
+  }, { replicas: true });
+  withWorkerEnvironment(0, undefined, () => {
+    assert.equal(route().arbitrationTiers, undefined);
+  }, { replicas: true, advisor: false });
+});
+
 test("artifacts controls the inputs schema and task validation", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { inputs } = registered("delegate_tasks").tools.get("delegate_tasks").parameters.properties.tasks.items.properties;
