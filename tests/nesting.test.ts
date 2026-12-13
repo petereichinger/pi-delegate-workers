@@ -56,6 +56,11 @@ test("nested tool waits for sibling work, delegates through the shared coordinat
     assert.match(result.content[0].text, /child/);
     handlers.get("tool_execution_end")!({ toolCallId: "delegate", toolName: "delegate_tasks" });
 
+    const following = await tool.execute("following", {
+      tasks: [{ task: "follow earlier child", role: "builder", after: [result.details.routes[0].id] }],
+    }, undefined, undefined, context);
+    assert.match(following.content[0].text, /status: skipped/);
+
     const blockerPending = coordinator.acquire(AbortSignal.timeout(3000), 2, slot.token);
     const controller = new AbortController();
     let childQueued!: () => void;

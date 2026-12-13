@@ -258,6 +258,23 @@ pi --mode rpc --no-session --model provider/model --thinking medium --tools ...
 
 The same model and thinking level are used for investigation and the subagent's synthesis pass. If either pass fails (for example, because the provider rejects the request at its usage limit), the result reports `error`, identifies the failed pass, and includes available findings. The subagent skips synthesis if investigation fails. Top-level calls append reported usage to parent session totals, including nested subagent tools and subagent compaction.
 
+### Run tasks in order
+
+Give a task a `name` and refer to it in another task's `after` list. Names are unique within one call, start with a lowercase letter, and use at most 32 lowercase letters, digits, or hyphens. Names such as `w2` are reserved for job IDs.
+
+```json
+{
+  "tasks": [
+    { "name": "build", "task": "Update the configuration docs", "role": "builder" },
+    { "task": "Review the updated docs", "role": "reviewer", "after": ["build"] }
+  ]
+}
+```
+
+`after` accepts up to 16 references: names from this call (in any order) or active and recent direct job IDs from earlier calls in the same session. Unknown references and cycles reject the batch before any job starts. `after` controls when jobs start; it does not pass their results to the next task.
+
+A dependent job waits without taking a worker slot or starting its deadline. By default, it ends as `skipped` if any dependency fails, times out, is cancelled, or is skipped. Set `onFailure: "run"` to run it anyway, with a short note about the failures. `delegate_status` shows `waiting` and the dependency IDs; `delegate_cancel` can cancel a waiting job.
+
 ### Consult an advisor
 
 An eligible subagent can call `consult_advisor` with `{ "question": "Check this conclusion" }`. The default target is the next higher tier in its resolved model set. To jump to a specific higher tier, use `{ "question": "Check this conclusion", "target": "advisor" }`, where `target` is a tier ID. Subagents at the top tier have no advisor. Explicit global (`PI_DELEGATE_TOOLS`) and per-task (`tools`) allowlists remain authoritative: include `consult_advisor` in each explicit list that applies to enable it where eligible. It is not added to restricted lists automatically.
@@ -305,7 +322,7 @@ Resuming waits for interrupted nested calls to settle before the subagent starts
 
 By default, `delegate_wait` waits for all selected jobs. Use `{ "until": "any" }` to return results that are already available, or wait for the first completion. Use `{ "until": "event" }` to also return on a subagent finding, blocker, or question. A selected subagent's question can end any wait early so the parent can answer. Set `ids` to select specific jobs. Without `ids`, the tool selects direct jobs queued or running when the wait starts, plus finished results not yet collected. Jobs submitted later are not included.
 
-With `until: "any"`, the result lists pending jobs in `pendingIds` and reports any paused, pausing, or blocked jobs in `skippedIds`, even if explicitly selected. The wait returns without results if all selected jobs are blocked. With the default `until: "all"`, an explicit selection of a paused or blocked job is an error. If a selected job becomes blocked during a wait for all, the wait returns control with an error without collecting results.
+With `until: "any"` or `"event"`, the result lists pending jobs in `pendingIds` and lists paused, blocked, or dependency-waiting jobs that it did not wait for in `skippedIds`. This does not change those jobs' state. With `until: "all"`, omit `ids` to wait for the full runnable pipeline. Explicitly selecting a job that is paused, blocked, or still waiting for dependencies is an error. If a selected job becomes blocked by a pause during the wait, the wait returns an error without collecting results.
 
 Finished results are available by ID for the last 50 jobs in the session. The tool returns full results, including failures, cancellations, and timeouts. Cancelling only the wait does not cancel the jobs. Aborting the parent run also cancels its jobs.
 

@@ -137,6 +137,62 @@ test("session start applies the advisor flag to the parent tools", async (t) => 
   assert.deepEqual(r.activeTools(), ["read", ADVISOR_TOOL].sort());
 });
 
+test("a dependent job waits for its dependency, and delegate_wait reports it", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  const { details } = await r.execute({
+    tasks: [
+      { task: "review after the first job", role: "reviewer", after: ["first"] },
+      { name: "first", task: "investigate first", role: "builder" },
+    ],
+  });
+  assert.deepEqual(details.ids, ["w1", "w2"]);
+  const waiting = await r.status("w1");
+  assert.equal(waiting.details.jobs[0].status, "waiting");
+  assert.match(waiting.content[0].text, /Waiting for w2/);
+  const any = await r.wait(["w1"], undefined, "any");
+  assert.deepEqual(any.details.skippedIds, ["w1"]);
+  await assert.rejects(r.wait(["w1"]), /w1 is waiting for job w2/);
+  const completion = r.wait();
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  const result = await completion;
+  assert.deepEqual(result.details.ids, details.ids);
+  const text = result.content[0].text;
+  assert.match(text, /status: ok\nname: first/);
+  assert.match(text, /status: ok\nrole: reviewer/);
+});
+
+test("a skipped dependent job reports the failed dependency", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  const { details } = await r.execute({
+    tasks: [
+      { name: "first", task: "investigate first", role: "builder", timeoutMs: 1 },
+      { task: "review after the first job", role: "reviewer", after: ["first"] },
+    ],
+  });
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  const result = await r.wait();
+  assert.deepEqual(result.details.ids, details.ids);
+  const text = result.content[0].text;
+  assert.match(text, /status: timed out/);
+  assert.match(text, /status: skipped/);
+  assert.match(text, /Job w2 was skipped because a job it waited for did not succeed:\n- Job w1 ended with: Job w1 timed out/);
+});
+
+test("a failed earlier job ID can skip a later chain without launching it", async (t) => {
+  const r = runtime(t);
+  await assert.rejects(r.execute({ tasks: [{ task: "unknown dependency", role: "builder", after: ["w9"] }] }), /unknown job or task name/);
+  const first = await r.execute({ tasks: [{ task: "cannot launch", role: "builder" }] });
+  assert.deepEqual(first.details.ids, ["w1"]);
+  assert.match((await r.wait()).content[0].text, /status: error/);
+  const next = await r.execute({ tasks: [
+    { name: "middle", task: "depends on an earlier call", role: "builder", after: ["w1"] },
+    { task: "depends on the skipped job", role: "builder", after: ["middle"] },
+  ] });
+  const result = await r.wait();
+  assert.deepEqual(result.details.ids, next.details.ids);
+  assert.equal((result.content[0].text.match(/status: skipped/g) ?? []).length, 2);
+});
+
 test("submission rejects a task without a role", async (t) => {
   const r = runtime(t);
   await assert.rejects(r.execute({ tasks: [{ task: "missing role" }] }), /requires an explicit role/i);

@@ -19,7 +19,7 @@ Build order: features, structured results, task dependencies, artifact handoff, 
 | --- | --- | --- | --- |
 | 1 | `features` flags for `nesting` and `advisor` | `0.22.0` | Done. See [Deviations](#deviations-in-step-1). |
 | 2 | Structured results | `0.23.0` | Done. The result field is `data`, not `output`. See [Deviations](#deviations-in-step-1). |
-| 3 | Task dependencies | — | Not started. The flags `artifacts`, `worktree`, and `replicas` are accepted and have no effect. |
+| 3 | Task dependencies | `0.24.0` | Done. The flags `artifacts`, `worktree`, and `replicas` are accepted and have no effect. |
 | 4 | Artifact handoff | — | Not started. |
 | 5 | Worktree isolation with the pool | — | Not started. |
 | 6 | Redundant reviews | — | Not started. |
@@ -170,8 +170,8 @@ A task can wait for other jobs before it starts. This permits a pipeline in one 
 
 ### Input
 
-- `name`: an optional key for a task, for example `fix`. Other tasks in the same call can refer to it. The pattern is `^[a-z][a-z0-9-]{0,31}$`, so a `name` cannot look like a job ID. Two tasks in one call cannot have the same `name`.
-- `after`: an array of references. A reference is a `name` from the same call or the job ID of an earlier call (`w2`).
+- `name`: an optional key for a task, for example `fix`. Other tasks in the same call can refer to it. It must match `^[a-z][a-z0-9-]{0,31}$` and cannot be `w` followed only by digits. Two tasks in one call cannot have the same `name`.
+- `after`: an array of up to 16 references. A reference is a `name` from the same call or a direct job ID from an earlier call (`w2`).
 - `onFailure`: `skip` (default) or `run`. It applies when a dependency ends with `error`, `timed out`, `cancelled`, or `skipped`.
 - A task with `after` can use any other option.
 
@@ -206,7 +206,7 @@ A reference to a later task in the same call is valid. It sets an order and is n
 - **Deadline:** `timeoutMs` starts when the job launches. Time in `waiting` is free.
 - **Cancel:** `delegate_cancel` on a waiting job cancels it. Aborting the parent run cancels waiting jobs with the others.
 - **Pause:** a waiting job cannot be paused.
-- **Wait:** `delegate_wait` with `until: "any"` lists waiting jobs in `skippedIds`. An explicit selection of a waiting job with `until: "all"` is an error, the same as for a paused job. A wait with no IDs selects waiting jobs with the queued jobs.
+- **Wait:** `delegate_wait` with `until: "any"` or `"event"` lists waiting jobs in `skippedIds`. An explicit selection of a waiting job with `until: "all"` is an error, the same as for a paused job. A wait for all with no IDs includes waiting jobs unless a pause blocks their pipeline.
 - **History:** a skipped job is a finished job and enters the last-50 history.
 
 ### Tests

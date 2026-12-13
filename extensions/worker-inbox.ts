@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 export type WorkerEvent = {
   id: string;
   jobId: string;
-  kind: "finding" | "blocker" | "question" | "completed" | "failed" | "cancelled" | "timed out";
+  kind: "finding" | "blocker" | "question" | "completed" | "failed" | "cancelled" | "timed out" | "skipped";
   message: string;
   required?: boolean;
 };

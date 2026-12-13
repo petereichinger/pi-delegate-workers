@@ -206,6 +206,19 @@ test("delegate_tasks accepts structured tasks without a legacy string adapter", 
   });
 });
 
+test("task names and dependencies validate their shape", () => {
+  withWorkerEnvironment(0, undefined, () => {
+    const tasks = registeredTool().parameters.properties.tasks.items;
+    assert.equal(Check(tasks, { task: "a", role: "builder", name: "fix", after: ["w1", "find"], onFailure: "run" }), true);
+    assert.equal(Check(tasks, { task: "a", role: "builder", name: "" }), false);
+    assert.equal(Check(tasks, { task: "a", role: "builder", name: "Fix" }), false);
+    assert.equal(Check(tasks, { task: "a", role: "builder", after: [] }), false);
+    assert.equal(Check(tasks, { task: "a", role: "builder", after: [1] }), false);
+    assert.equal(Check(tasks, { task: "a", role: "builder", after: ["a", "a"] }), false);
+    assert.equal(Check(tasks, { task: "a", role: "builder", onFailure: "ignore" }), false);
+  });
+});
+
 test("delegate_wait validates its optional completion condition", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { parameters } = registeredTool("delegate_wait");
