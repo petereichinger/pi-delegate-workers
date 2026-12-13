@@ -20,8 +20,7 @@ The parent agent decides what to delegate from normal prompts. Each subagent run
 - automatic model-set selection from the active parent model
 - per-task model-set overrides for aligned or cross-model delegation
 - global, Git-repository, and current-directory JSON configuration
-- live widget with a goal and current activity for each subagent
-- progress text and current tool activity streamed from each subagent over RPC
+- one-line worker summaries in the live widget; `/workers` shows activity and read-only session transcripts
 - per-subagent synthesis before returning results to the parent
 - optional per-task `outputSchema` for a validated JSON result
 - optional redundant reviews with two independent workers and arbitration on disagreement
@@ -391,7 +390,7 @@ Both parent and subagent consultations send the question and bounded recent text
 ### Communicate with subagents
 
 - `delegate_steer({ "id": "w2", "message": "Use the existing test fixture." })` queues a note for a running direct subagent. Pi can deliver it before the subagent's next model call, after its current tools finish. `queued` is not a delivery receipt; `handled` means an input handler intercepted the note. Steering does not restart jobs or interrupt tools.
-- A direct subagent can call `delegate_report({ "kind": "finding", "message": "The fixture already covers this case." })`. The other kinds are `blocker` and `question`. Routine progress belongs in the live widget. `delegate_report` is available by default to direct subagents only; explicit tool lists must include it to allow reporting.
+- A direct subagent can call `delegate_report({ "kind": "finding", "message": "The fixture already covers this case." })`. The other kinds are `blocker` and `question`. Routine progress is visible in `/workers`. `delegate_report` is available by default to direct subagents only; explicit tool lists must include it to allow reporting.
 - A question has an ID. The parent can answer with `delegate_reply({ "questionId": "…", "message": "Use the existing fixture." })`, ask the user, or cancel the job. A question with `required: true` waits for the reply, releases the subagent's active slot, and keeps its live slot. The subagent must reacquire active capacity before continuing. Pausing, cancellation, or timeout can close the question. An ordinary question does not block; its reply is queued as steering if the subagent is still running.
 - The parent receives events at the next safe model boundary or through a pending `delegate_wait`, not both. Questions and terminal events start a continuation when the parent is idle. Idle findings and blockers enter the transcript without starting a turn. A continuation does not have to produce a user-facing progress update.
 
@@ -400,6 +399,17 @@ Both parent and subagent consultations send the question and bounded recent text
 The main agent can call `delegate_status` with `{}` to list active jobs or with `{ "id": "w3" }` to look up one job. The tool returns a snapshot of direct jobs, not nested jobs. It includes the job ID, role, state, a short label, and progress or the current tool name when available. `cancelling` means a cancellation was requested but the job has not stopped yet.
 
 Lookup by ID also covers the last 50 finished jobs in the current session. Session switches and reloads clear this history. A missing ID does not imply the job is still running.
+
+### Inspect workers
+
+The widget shows one line per active or queued worker: state icon, zero-padded job ID, profile, role icon, and a short task description. Columns are padded, so descriptions start at the same position. The color of the state icon shows the state; `/workers` shows its name. Job IDs such as `w01` and `w01.02` are accepted by `/cancel-worker` and the delegate tools as `w1` and `w1.2`. The entire line fits in 100 characters or the available terminal width, whichever is smaller. A task may supply a `label` of 1–72 characters for a concise description. Otherwise the widget shortens the task text. The label does not change the prompt or the dependency `name`.
+
+In the TUI, run **`/workers`** to see the same summary and two detail lines for each active or recent worker. Nested workers and replica reviews have their own rows.
+
+- **↑/↓** selects a worker. **Enter** opens its read-only session.
+- **↑/↓**, **PgUp/PgDn**, and **Home/End** scroll. **Esc** returns to the list or closes it.
+
+The session shows inherited conversation text, worker prompts, visible replies, tool calls, and tool results. Nested sessions update as messages finish. Images and private reasoning are excluded. Prompts and tool output can contain sensitive data. The inspector keeps text in memory for active workers and the last 50 finished workers. It marks omitted history and truncated entries (512,000 characters per session, 256,000 per entry). Switching sessions or reloading clears the inspection history.
 
 ### Cancel, pause, and resume jobs
 
@@ -465,5 +475,5 @@ When a resolved profile controls the model or thinking level, conflicting `--pro
 - RPC stdout records are limited to 16 MiB each. An oversized record stops that worker and returns a protocol error instead of leaving its task waiting for completion.
 - A worker cannot start another prompt until an aborted prompt has settled. Task cancellation and deadlines dispose the worker process.
 - The parent extension captures at most the first 32,768 characters of investigation assistant text and 16,384 characters of synthesis assistant text. Clipped fallback or synthesis reports are marked. This does not limit the subagent's conversation context or tool results.
-- The live parent widget keeps each subagent's state icon, ID, role icon and label, profile, and assigned goal on one line while RPC events update a separate current-activity line. Streamed text updates are throttled to at most one widget refresh per second; state changes refresh immediately. Use `/cancel-worker <id>` to stop one subagent without stopping the others.
+- Worker activity and session inspection are read-only. Use `/cancel-worker <id>` to stop one subagent without stopping the others.
 - The parent UI queues subagent dialogs. When a worker process shuts down, the parent dismisses its open dialog and skips its queued dialogs. While a proxied dialog is open, the parent emits `herdr:blocked` so the authoritative TUI integration reports that it is waiting for input.

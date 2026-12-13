@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createWorkerCoordinator } from "../extensions/coordinator.ts";
-import { activeJobStatus, formatWorkerWidgetLines, scheduleTask } from "../extensions/index.ts";
+import { formatWorkerWidgetLines, workerViews } from "../extensions/worker-display.ts";
+import { activeJobStatus, scheduleTask } from "../extensions/index.ts";
 import { emptyUsage, RpcPromptInterruptedError } from "../extensions/rpc-worker.ts";
 import { createRpcUiDialogQueue } from "../extensions/ui-dialog-queue.ts";
 
@@ -72,8 +73,8 @@ test("replicas share a parent, run independently, and aggregate matching results
   assert.deepEqual(h.controls.map((control) => control.id).sort(), ["w1.1", "w1.2"]);
   const group = h.workers.get("w1")!;
   assert.deepEqual(activeJobStatus(group).children?.map((child) => child.id), ["w1.1", "w1.2"]);
-  const lines = formatWorkerWidgetLines([group], (_, line) => line).join("\n");
-  assert.match(lines, /w1\.1[\s\S]*w1\.2/);
+  const lines = formatWorkerWidgetLines(workerViews([group]), (_, line) => line).join("\n");
+  assert.match(lines, /w01\.01[\s\S]*w01\.02/);
   h.controls.forEach((control) => control.release());
   const result = await done;
   assert.equal(result.outcome, "agreed");

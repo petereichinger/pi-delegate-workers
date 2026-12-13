@@ -304,6 +304,20 @@ test("delegate_tasks accepts structured tasks without a legacy string adapter", 
   });
 });
 
+test("display labels are optional and separate from dependency names and prompts", () => {
+  withWorkerEnvironment(0, undefined, () => {
+    const task = { role: "reviewer" as const, task: "Detailed instructions", name: "review", label: "Review auth" };
+    const schema = registeredTool().parameters.properties.tasks.items;
+    assert.ok(Check(schema, task));
+    assert.equal(Check(schema, { ...task, label: "x".repeat(73) }), false);
+    assert.throws(() => routeTasks({} as any, [{ ...task, label: " " }], config), /label/);
+    const [routed] = routeTasks({} as any, [task], config);
+    assert.equal(routed?.name, task.name);
+    assert.equal(routed?.task, task.task);
+    assert.equal(routed?.label, task.label);
+  });
+});
+
 test("task names and dependencies validate their shape", () => {
   withWorkerEnvironment(0, undefined, () => {
     const tasks = registeredTool().parameters.properties.tasks.items;

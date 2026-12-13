@@ -93,7 +93,8 @@ function runtime(t: TestContext, settings = {}, fakeRpc = false) {
     }
   });
   return {
-    cwd, messages, notifications, usageRecords, stop,
+    cwd, messages, notifications, usageRecords, stop, ctx,
+    browse: () => commands.get("workers")!.handler("", ctx),
     activeTools: () => [...activeTools].sort(),
     setIdle: (value: boolean) => { idle = value; },
     apply: (id: string, files?: string[], release?: boolean) => communication.get("delegate_apply")!.execute("apply-call", { id, files, release }, undefined, undefined, ctx),
@@ -124,6 +125,44 @@ async function until(condition: () => boolean) {
   const signal = AbortSignal.timeout(6000);
   while (!condition()) await delay(20, undefined, { signal });
 }
+
+test("/workers inspects running and finished sessions without changing the compact widget", { skip: process.platform === "win32", timeout: 10000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  Object.assign(r.ctx, { mode: "tui" });
+  let widget: Component | undefined;
+  let browser: Component | undefined;
+  Object.assign(r.ctx.ui, {
+    setWidget: (_key: string, factory?: (_tui: unknown, theme: Theme) => Component) => {
+      widget = factory?.({}, r.ctx.ui.theme);
+    },
+    custom: (factory: (...args: any[]) => Component) => new Promise<void>((done) => {
+      browser = factory(
+        { terminal: { rows: 28 }, requestRender() {} }, r.ctx.ui.theme,
+        { matches: (data: string, action: string) => data === action }, done,
+      );
+    }),
+  });
+  await r.start();
+  await r.execute({ tasks: [{ task: "Long task instructions", label: "Check refresh", role: "reviewer" }] });
+  await until(() => widget?.render(120)[0]?.endsWith("Check refresh") === true);
+  assert.equal(widget!.render(120).length, 1);
+  assert.match(widget!.render(120)[0]!, /^\S+ w01 \[blcd\] \S+ Check refresh$/);
+  assert.doesNotMatch(widget!.render(120)[0]!, /partial evidence|Long task/);
+  const closed = r.browse();
+  await until(() => !!browser?.render(120).some((line) => line.includes("partial evidence")));
+  assert.ok(browser!.render(120)[1]?.endsWith(widget!.render(120)[0]!));
+  browser!.handleInput!("tui.select.confirm");
+  assert.match(browser!.render(120).join("\n"), /read-only/);
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  await until(() => !widget);
+  const transcript = browser!.render(120).join("\n");
+  assert.match(transcript, /investigation evidence/);
+  assert.match(transcript, /continued evidence/);
+  browser!.handleInput!("tui.select.cancel");
+  assert.match(browser!.render(120)[1]!, /Check refresh/);
+  browser!.handleInput!("tui.select.cancel");
+  await closed;
+});
 
 test("session start applies the advisor flag to the parent tools", async (t) => {
   const r = runtime(t);

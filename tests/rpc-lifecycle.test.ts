@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { ADVISOR_TIERS_ENV, ADVISOR_TOOL } from "../extensions/advisor.ts";
 import { DEFAULT_FEATURES, FEATURES_ENV } from "../extensions/config.ts";
+import { WorkerSessions } from "../extensions/worker-display.ts";
 import { runTask } from "../extensions/index.ts";
 import { createRpcWorker } from "../extensions/rpc-worker.ts";
 import { createRpcUiDialogQueue } from "../extensions/ui-dialog-queue.ts";
@@ -155,6 +156,7 @@ test("nested worker widget updates stay under their parent and clear on completi
     { task: "parent", profile: "balanced", role: "builder", modelSetSource: "none" }, "w1",
     {
       background: true,
+      sessions: new WorkerSessions(),
       uiDialogQueue: createRpcUiDialogQueue(),
       reportInputStatus: () => undefined,
       createWorker: (options) => createRpcWorker({
@@ -164,7 +166,7 @@ test("nested worker widget updates stay under their parent and clear on completi
     },
   );
   assert.equal(result.ok, true);
-  assert.ok(widgets.some((lines) => lines?.some((line) => line === "w1.1 Goal: child")));
+  assert.ok(widgets.some((lines) => lines?.some((line) => line === "w1.1 child")));
   assert.equal(widgets.at(-1), undefined);
 });
 

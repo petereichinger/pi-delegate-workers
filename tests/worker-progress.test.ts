@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { displayWorkerId, formatWorkerWidgetLines, workerView, workerViews, WorkerSessions } from "../extensions/worker-display.ts";
 import {
   appendWorkerActivity,
   describeWorkerTool,
-  formatWorkerDisplayLines,
-  formatWorkerWidgetLines,
   normalizeWorkerId,
 } from "../extensions/index.ts";
 
@@ -39,64 +39,63 @@ test("bounds streamed worker activity without changing its displayed prefix", ()
   assert.equal(appendWorkerActivity("Reading ", "a file"), "Reading a file");
 });
 
-test("orders each parent's nested states before the next parent, including queued workers", () => {
-  const state = (id: string, nestedLines?: string[]) => ({
-    id, task: `Task ${id}`, role: "builder" as const, profile: "fast" as const, status: "queued", latestMessage: "Waiting", nestedLines,
-  });
-  const lines = formatWorkerWidgetLines([
-    state("w2", ["w2.1 Goal: Child 2"]),
-    state("w10"),
-    state("w1", ["w1.1 Goal: Child 1", "w1.2 Goal: Child 1b", "w1.10 Goal: Child 1j"]),
-    state("w3"),
-  ], (_color, text) => text);
+const state = (id: string) => ({
+  id, task: `Task ${id}`, role: "builder" as const, profile: "fast", status: "queued", latestMessage: "Waiting",
+});
+const plain = (_color: string, text: string) => text;
 
-  assert.deepEqual(lines.filter((line) => line.includes("Goal:")), [
-    " w1 󰣪 builder [fast] Goal: Task w1",
-    "w1.1 Goal: Child 1",
-    "w1.2 Goal: Child 1b",
-    "w1.10 Goal: Child 1j",
-    " w2 󰣪 builder [fast] Goal: Task w2",
-    "w2.1 Goal: Child 2",
-    " w3 󰣪 builder [fast] Goal: Task w3",
-    " w10 󰣪 builder [fast] Goal: Task w10",
-  ]);
-  assert.deepEqual(
-    formatWorkerWidgetLines([state("w1.10"), state("w1.2")], (_color, text) => text)
-      .filter((line) => line.includes("Goal:")),
-    [" w1.2 󰣪 builder [fast] Goal: Task w1.2", " w1.10 󰣪 builder [fast] Goal: Task w1.10"],
-  );
+test("one summary per worker in numeric order with children below their parent", () => {
+  const lines = formatWorkerWidgetLines(workerViews([
+    { ...state("w2"), nested: [workerView(state("w2.1"))] },
+    state("w10"),
+    { ...state("w1"), children: [state("w1.1"), state("w1.2")] },
+    state("w3"),
+  ]), plain);
+  assert.deepEqual(lines, ["w1", "w1.1", "w1.2", "w2", "w2.1", "w3", "w10"].map((id) =>
+    ` ${displayWorkerId(id).padEnd(6)} [fast] 󰣪 Task ${id}`));
+  assert.equal(displayWorkerId("w2.10"), "w02.10");
+  assert.equal(normalizeWorkerId("01"), "w1");
+  assert.equal(normalizeWorkerId("w01.02"), "w1.2");
+  assert.equal(normalizeWorkerId("w001.002"), "w1.2");
+  assert.equal(normalizeWorkerId("w0"), undefined);
   assert.equal(normalizeWorkerId("1.10"), "w1.10");
   assert.equal(normalizeWorkerId("w1.2"), "w1.2");
 });
 
-test("displays each worker role and its icon", () => {
-  const roles = [
-    ["implementer", "󰅩"], ["builder", "󰣪"], ["investigator", "󰍉"], ["reviewer", "󰢨"],
-  ] as const;
-  for (const [role, icon] of roles) {
-    const lines = formatWorkerWidgetLines([
-      { id: "w1", task: "Task w1", role, profile: "fast", status: "queued", latestMessage: "Waiting" },
-    ], (_color, text) => text);
-    assert.equal(lines[0], ` w1 ${icon} ${role} [fast] Goal: Task w1`);
+test("role icons and short labels stay stable while activity changes in the browser", () => {
+  for (const [role, icon] of [["implementer", "󰅩"], ["builder", "󰣪"], ["investigator", "󰍉"], ["reviewer", "󰢨"]] as const) {
+    const worker = { ...state("w1"), role, status: "running", label: "Trace refresh failures" };
+    const [summary] = formatWorkerWidgetLines([workerView(worker)], plain);
+    assert.equal(summary, ` w01 [fast] ${icon} Trace refresh failures`);
+    const changed = { ...worker, lastActivity: "Searching", latestMessage: "Reading auth.ts" };
+    assert.equal(workerView(changed).summary, summary);
+    assert.deepEqual(workerView(changed).details, ["Now: Reading auth.ts", "Last: Searching"]);
+    assert.equal(workerView({ ...changed, pause: { status: "paused" } }).status, "paused");
   }
 });
 
-test("keeps the worker goal stable while current activity changes", () => {
-  const reading = formatWorkerDisplayLines(
-    "w1 [balanced]",
-    "Trace token refresh failures",
-    "Reading extensions/index.ts",
-  );
-  const searching = formatWorkerDisplayLines(
-    "w1 [balanced]",
-    "Trace token refresh failures",
-    "Searching for refreshToken",
-  );
+test("summaries strip control codes, collapse whitespace and fit 100 characters and columns", () => {
+  for (const text of ["x", "界", "😀", "a\u0301"]) {
+    const task = "\x1b[31mRead\x1b[0m\r\n\t" + text.repeat(150);
+    const [summary] = formatWorkerWidgetLines([workerView({ ...state("w3"), task })], plain);
+    assert.ok(summary);
+    assert.match(summary, /Read .*…$/);
+    assert.doesNotMatch(summary, /[\r\n\x1b\t]/);
+    assert.ok(visibleWidth(summary) <= 100 && Array.from(summary).length <= 100);
+  }
+});
 
-  assert.deepEqual(reading, [
-    "w1 [balanced] Goal: Trace token refresh failures",
-    "  Now: Reading extensions/index.ts",
-  ]);
-  assert.equal(searching[0], reading[0]);
-  assert.notEqual(searching[1], reading[1]);
+test("nested transcripts survive completion and expire with the last 50 sessions", () => {
+  const sessions = new WorkerSessions();
+  const child = new WorkerSessions((payload) => sessions.receive("w1", payload));
+  const view = workerView(state("w1.1"));
+  child.start(view.id).append(["Worker output"]);
+  sessions.receive("w1", ["entry", "w2.1", "wrong parent"]);
+  child.finish(view);
+  assert.deepEqual(sessions.rows([])[0]?.transcript(), ["Worker output"]);
+  for (let id = 2; id <= 51; id++) sessions.finish(workerView(state(`w${id}`)), "Result");
+  assert.equal(sessions.rows([]).length, 50);
+  assert.equal(sessions.rows([]).some((row) => row.id === view.id), false);
+  sessions.clear();
+  assert.deepEqual(sessions.rows([]), []);
 });

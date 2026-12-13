@@ -152,7 +152,7 @@ function receive(record) {
     return;
   }
   if (scenario === "widget") {
-    send({ type: "extension_ui_request", id: `widget-${prompts}`, method: "setWidget", widgetKey: "delegate-workers", widgetLines: prompts === 1 ? ["w1.1 Goal: child", "  Now: running"] : undefined });
+    send({ type: "extension_ui_request", id: `widget-${prompts}`, method: "setWidget", widgetKey: "delegate-workers", widgetLines: prompts === 1 ? ["rows", JSON.stringify({ id: "w1.1", summary: "w1.1 child", status: "working", details: ["Now: running", "Last: queued"] })] : ["rows"] });
   }
   if (prompts === 1) process.stdout.write("not-json\n");
   finish(prompts === 1 ? `first:\u2028${"x".repeat(50)}` : "summary");

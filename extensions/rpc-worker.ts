@@ -312,6 +312,7 @@ export function createRpcWorker(options: {
   ui?: RpcUi;
   uiPrefix?: string;
   onDelegateWidget?: (lines?: string[]) => void;
+  onSessionEvent?: (event: RpcEvent) => void;
   onSteeringCleared?: (count: number) => void;
   uiDialogQueue?: RpcUiDialogQueue;
   dialogsOnly?: boolean;
@@ -549,6 +550,9 @@ export function createRpcWorker(options: {
   }
 
   parseJsonl(proc, (event) => {
+    if (event.type === "message_start" || event.type === "message_update" || event.type === "message_end") {
+      try { options.onSessionEvent?.(event); } catch { /* Display capture must not interrupt worker protocol handling. */ }
+    }
     const eventUsage = getRpcEventUsage(event);
     if (eventUsage) usage = addUsage(usage, eventUsage);
 
