@@ -44,7 +44,7 @@ export function harness() {
     abort: () => undefined,
     dispose: () => undefined,
   })) as any;
-  const launch = (id: string, extra: Record<string, unknown>, options: { fail?: boolean; gated?: boolean; sharedContext?: string; inputs?: ArtifactInput[]; dependencies?: string[]; signal?: AbortSignal } = {}) => {
+  const launch = (id: string, extra: Record<string, unknown>, options: { fail?: boolean; gated?: boolean; sharedContext?: string; inputs?: ArtifactInput[]; afterIds?: string[]; dependencies?: string[]; signal?: AbortSignal } = {}) => {
     const { fail = false, gated = false, ...rest } = options;
     const done = scheduleTask(ctx, workers, queued, coordinator, task(extra), id, {
       uiDialogQueue: createRpcUiDialogQueue(),

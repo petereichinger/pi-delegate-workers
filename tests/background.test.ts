@@ -540,6 +540,29 @@ async function isolatedRuntime(t: TestContext, release = true, setupCommand: str
   return { ...r, tree, lock: tree + ".lock", disable: async () => { enabled = false; await r.start(); } };
 }
 
+test("a reviewer can read only direct after results, without preloading the bodies", { skip: process.platform === "win32", timeout: 20000 }, async (t) => {
+  const r = runtime(t, {}, true);
+  writeFileSync(join(r.cwd, "release-workers"), "");
+  await r.execute({ tasks: [
+    { name: "root", role: "builder", task: "private root" },
+    { name: "a", role: "builder", task: "first", after: ["root"] },
+    { name: "b", role: "builder", task: "second", outputSchema: { type: "object" } },
+    { role: "reviewer", task: "read direct results", after: ["a", "b"] },
+  ] });
+  await r.wait();
+  const events = readFileSync(join(r.cwd, "rpc-events.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const prompt = events.find(e => e.message?.endsWith("read direct results")).message;
+  assert.match(prompt, /delegate_read_result.*w2.*first.*w3.*second/s);
+  assert.doesNotMatch(prompt, /continued evidence|private root|structured_output_error/);
+  const event = events.find(e => e.type === "reads");
+  assert.match(event.reads[0], /direct after dependencies/);
+  assert.match(event.reads[1], /Job w2.*continued evidence/s);
+  assert.match(event.reads[2], /Job w3.*structured_output_error/s);
+  assert.ok(event.args.includes("--no-extensions") && event.args.includes("--no-mcp"));
+  assert.ok(event.args.includes("read,grep,find,ls,delegate_read_result"));
+  await until(() => !existsSync(event.path));
+});
+
 const isolated = { task: "write in isolation", role: "builder", isolation: "worktree" };
 const unix = { skip: process.platform === "win32", timeout: 20000 };
 

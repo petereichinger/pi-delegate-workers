@@ -6,8 +6,9 @@ import type { SessionMessageEntry } from "@earendil-works/pi-coding-agent";
 import { ADVISOR_TIERS_ENV } from "./advisor.ts";
 import { FEATURES_ENV, type DelegateTierConfig, type FeatureFlags, type ThinkingLevel } from "./config.ts";
 import type { RpcUiDialogQueue } from "./ui-dialog-queue.ts";
-import { openWorkerHistory } from "./worker-history.ts";
-import { READ_ONLY_TOOLS } from "./worker-roles.ts";
+import type { PredecessorResult } from "./read-result.ts";
+import { openWorkerFile, openWorkerHistory } from "./worker-history.ts";
+import { READ_ONLY_TOOLS, READ_RESULT } from "./worker-roles.ts";
 
 export type RpcEvent = any;
 
@@ -263,14 +264,14 @@ export function buildWorkerArgs(
   tools: string[],
   routing: WorkerRoutingOptions = {},
 ): string[] {
-  if (routing.readOnly && (!tools.length || tools.some((tool) => !READ_ONLY_TOOLS.includes(tool)))) {
-    throw new Error("A read-only worker requires an allowlist of built-in file inspection tools");
+  if (routing.readOnly && (!tools.length || tools.some((tool) => tool !== READ_RESULT && !READ_ONLY_TOOLS.includes(tool)))) {
+    throw new Error("A read-only worker requires an allowlist of built-in file inspection tools or delegate_read_result");
   }
   let extraArgs = splitExtraArgs(process.env.PI_DELEGATE_EXTRA_ARGS);
   if (routing.readOnly) extraArgs = extraArgs.includes("--offline") ? ["--offline"] : [];
   extraArgs = removeOptions(extraArgs, ["--mode", "--session", "--session-id", "--session-dir", "--fork"])
     .filter((arg) => !["--no-session", "--continue", "-c", "--resume", "-r"].includes(arg));
-  if (routing.enforceTools || routing.nestedDelegation || routing.consultation) {
+  if (routing.enforceTools || routing.nestedDelegation || routing.consultation || tools.includes(READ_RESULT)) {
     extraArgs = removeOptions(extraArgs, ["--tools", "-t"]);
   }
   if (routing.model !== undefined) {
@@ -285,6 +286,7 @@ export function buildWorkerArgs(
     : ["--no-session"]), "--tools", tools.join(",")];
   if (routing.readOnly) args.push("--no-extensions", "--no-mcp");
   else if (routing.nestedDelegation || routing.consultation) args.push("--extension", fileURLToPath(new URL("./index.ts", import.meta.url)));
+  if (tools.includes(READ_RESULT)) args.push("--extension", fileURLToPath(new URL("./read-result.ts", import.meta.url)));
   args.push(...extraArgs);
   if (typeof routing.model === "string") {
     args.push("--model", routing.model);
@@ -298,6 +300,7 @@ export function buildWorkerArgs(
 export function createRpcWorker(options: {
   cwd: string;
   worktree?: string;
+  predecessors?: PredecessorResult[];
   tools: string[];
   model?: string | null;
   thinkingLevel?: ThinkingLevel | null;
@@ -325,6 +328,7 @@ export function createRpcWorker(options: {
 }): RpcWorker {
   const bin = process.env.PI_DELEGATE_PI_BIN || "pi";
   const history = options.history?.length ? openWorkerHistory(options.cwd, options.history) : undefined;
+  let snapshot: ReturnType<typeof openWorkerFile> | undefined;
   const start = () => (options.spawnWorker ?? spawn)(
     bin,
     buildWorkerArgs(options.tools, {
@@ -339,9 +343,10 @@ export function createRpcWorker(options: {
     {
       cwd: options.cwd,
       stdio: ["pipe", "pipe", "pipe"],
-      ...(options.coordinatorEndpoint ? { env: {
+      ...(options.coordinatorEndpoint || snapshot || process.env.PI_DELEGATE_RESULTS ? { env: {
         ...(options.worktree ? gitEnvironment() : process.env),
         ...(options.worktree ? { PI_DELEGATE_WORKTREE: options.worktree } : {}),
+        PI_DELEGATE_RESULTS: snapshot?.path,
         PI_DELEGATE_COORDINATOR_ENDPOINT: options.coordinatorEndpoint,
         PI_DELEGATE_WORKER_TOKEN: options.workerToken,
         PI_DELEGATE_PARENT_WORKER_ID: options.uiPrefix,
@@ -353,12 +358,18 @@ export function createRpcWorker(options: {
   );
   let proc: ChildProcessWithoutNullStreams;
   try {
+    if (options.tools.includes(READ_RESULT)) {
+      if (!options.predecessors?.length) throw new Error("No direct predecessor results available.");
+      snapshot = openWorkerFile("results.json", JSON.stringify(options.predecessors));
+    }
     proc = start();
   } catch (error) {
+    snapshot?.dispose();
     history?.dispose();
     throw error;
   }
   if (history) proc.once("close", history.dispose);
+  if (snapshot) proc.once("close", snapshot.dispose);
   const exited = options.worktree ? new Promise<void>((resolve) => {
     proc.once("exit", () => resolve());
     proc.once("close", () => resolve());

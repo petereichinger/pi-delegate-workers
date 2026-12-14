@@ -172,6 +172,25 @@ test("replicas skip identical and unavailable alternatives and use the first rev
   }, { replicas: true, advisor: false });
 });
 
+test("predecessor reads require explicit after edges and permission at each level", () => {
+  const request = { task: "inspect", role: "reviewer" as const, after: ["w1"] };
+  const tool = "delegate_read_result";
+  const route = (extra = {}) => routeTasks({} as any, [{ ...request, ...extra }], config)[0]!.tools!;
+  for (const depth of [0, 1]) {
+    withWorkerEnvironment(depth, undefined, () => {
+      assert.deepEqual(route(), ["read", "grep", "find", "ls", tool]);
+      assert.deepEqual(route({ tools: ["read"] }), ["read"]);
+      assert.deepEqual(route({ tools: [tool] }), [tool]);
+      assert.throws(() => route({ after: undefined, inputs: [{ id: "w1" }], tools: [tool] }), /subset/);
+    });
+    withWorkerEnvironment(depth, "read", () => assert.deepEqual(route(), ["read"]));
+    withWorkerEnvironment(depth, undefined, () => {
+      assert.ok(!route().includes(tool));
+      assert.throws(() => route({ tools: [tool] }), /features.artifacts/);
+    }, { artifacts: false });
+  }
+});
+
 test("artifacts controls the inputs schema and task validation", () => {
   withWorkerEnvironment(0, undefined, () => {
     const { inputs } = registered("delegate_tasks").tools.get("delegate_tasks").parameters.properties.tasks.items.properties;
@@ -221,7 +240,7 @@ for (const workerDepth of [1, 2]) {
       const tool = registeredTool();
       assert.equal(
         tool.parameters.properties.tasks.items.properties.tools.description,
-        "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only use built-in file inspection tools.",
+        "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only inspect files and read authorized predecessor results.",
       );
       const context = { model: undefined } as any;
       for (const tools of [expected, ["read", "codemode", "tool_search"], ...expected.map((name) => [name])]) {
@@ -243,7 +262,7 @@ for (const workerDepth of [1, 2]) {
       const tool = registeredTool();
       assert.equal(
         tool.parameters.properties.tasks.items.properties.tools.description,
-        "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only use built-in file inspection tools.",
+        "Optional per-task subset of the tools allowed by both the role and PI_DELEGATE_TOOLS. Investigators and reviewers can only inspect files and read authorized predecessor results.",
       );
       const context = { model: undefined } as any;
       assert.deepEqual(

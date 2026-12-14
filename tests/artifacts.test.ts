@@ -37,6 +37,7 @@ test("only unfinished inputs add dependencies, with no duplicate waits", () => {
   ], ["w3", "w4"], (id) => id === "w1" ? "finished" : "active");
   assert.deepEqual(plan, {
     dependencies: ["w4", "w2"],
+    afterIds: ["w4"],
     inputs: [{ id: "w1" }, { id: "w4", maxChars: 400 }, { id: "w2" }],
   });
 });
@@ -111,6 +112,20 @@ test("a forward input waits without a slot and reaches the prompt in input order
   assert.deepEqual(result.inputs, [{ id: "w3", chars: 6 }, { id: "w1", chars: 6 }]);
   assert.match(h.prompts[4]!, /Shared context:\nContext.*Result of job w3:\nSource task: "Find cause"\nResult:\nanswer.*Result of job w1:\nSource task: "Earlier"\nResult:\nanswer.*Assigned task:\nWrite tests/s);
   assert.doesNotMatch(h.prompts[5]!, /Result of job/);
+});
+
+test("onFailure run lists failed direct predecessors once alongside inline previews", async () => {
+  const h = harness();
+  await h.launch("w1", { task: "failed source" }, { fail: true });
+  const [plan] = resolveTaskDependencies([
+    { after: ["w1", "w1"], inputs: [{ id: "w1" }] },
+  ], ["w2"], () => "finished");
+  const result = await h.launch("w2", { onFailure: "run" }, plan);
+  assert.equal(result.ok, true);
+  const prompt = h.prompts.find(message => message.includes("delegate_read_result"))!;
+  assert.match(prompt, /Result of job w1:.*worker crashed/s);
+  assert.equal(prompt.match(/"id":"w1"/g)?.length, 1);
+  assert.match(prompt, /"status":"error"/);
 });
 
 test("unfinished failures follow onFailure; a finished failure is just input data", async () => {

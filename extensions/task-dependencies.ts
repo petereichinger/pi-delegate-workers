@@ -85,10 +85,10 @@ export function resolveTaskDependencies(
       if (field !== "inputs" || state === "active") dependencies.add(reference);
       return reference;
     }
-    for (const reference of task.after ?? []) resolve(reference, "after");
+    const afterIds = [...new Set(task.after?.map((reference) => resolve(reference, "after")))];
     const inputs = task.inputs?.map((input) => ({ ...input, id: resolve(input.id, "inputs") }));
     const from = typeof task.isolation === "object" ? resolve(task.isolation.from, "isolation.from") : undefined;
-    return { dependencies: [...dependencies], inputs, ...(from ? { from } : {}) };
+    return { dependencies: [...dependencies], afterIds, inputs, ...(from ? { from } : {}) };
   });
   detectCycles(nodes, tasks, ids);
   return resolved;

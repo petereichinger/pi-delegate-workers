@@ -30,7 +30,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     active = true;
     send({ type: "response", id: record.id, command: "prompt", success: true, data: { disposition: "started" } });
     send({ type: "agent_start" });
-    if (prompts === 1 && existsSync("ask-parent") && record.message.includes("ask before finishing")) {
+    if (prompts === 1 && record.message.endsWith("read direct results")) {
+      void (async () => {
+        const path = process.argv.find(arg => arg.endsWith("/read-result.ts"));
+        const { default: extension } = await import(path);
+        let tool;
+        extension({ registerTool: registered => { tool = registered; } });
+        const reads = await Promise.all(["w1", "w2", "w3"].map(async id => {
+          try { return (await tool.execute("read", { id })).content[0].text; }
+          catch (error) { return error.message; }
+        }));
+        log({ type: "reads", reads, path: process.env.PI_DELEGATE_RESULTS, args: process.argv });
+        finish("read results");
+      })().catch((error) => { console.error(error); process.exit(1); });
+    } else if (prompts === 1 && existsSync("ask-parent") && record.message.includes("ask before finishing")) {
       void (async () => {
         const { default: extension } = await import(process.env.TEST_WORKER_EXTENSION);
         const tools = new Map();

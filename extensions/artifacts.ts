@@ -29,7 +29,7 @@ export function decodeInputs(value: unknown): ArtifactInput[] {
   });
 }
 
-function artifactContent({ output, data, dataError }: ArtifactSource): string {
+export function artifactContent({ output, data, dataError }: ArtifactSource): string {
   if (dataError !== undefined) return `structured_output_error: ${dataError}\n${output}`;
   if (data === undefined) return output;
   const json = JSON.stringify(data);

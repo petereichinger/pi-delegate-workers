@@ -139,7 +139,7 @@ The `features` object switches options on or off. Each value is a boolean, and t
 | `nesting` | `true` | Subagents cannot delegate. `delegate_tasks` is not available to them. |
 | `advisor` | `true` | `consult_advisor` and `/advisor` are not available, and subagents get no advisor tiers. |
 | `structuredOutput` | `true` | A task cannot use `outputSchema`. |
-| `artifacts` | `true` | A task cannot use `inputs`. |
+| `artifacts` | `true` | A task cannot use `inputs`. `after` orders tasks without granting result access. |
 | `worktree` | `false` | A task cannot use `isolation`; `delegate_apply` is not available. |
 | `replicas` | `false` | A task cannot enable redundant reviews with `replicas`. |
 
@@ -242,7 +242,7 @@ The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out
 
 `timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the subagent is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 
-`tools` is an optional non-empty array of distinct tool names. It narrows the role's tool allowlist. Read-only roles have only Pi's built-in `read`, `grep`, `find`, and `ls` tools. They cannot run shell commands, load extensions or MCP tools, or delegate. This restricts what the agent can do; it is not an OS filesystem sandbox. An explicit `PI_DELEGATE_TOOLS` narrows this list further. Write roles use the normal `PI_DELEGATE_TOOLS` defaults and can use `grep`, `find`, or `ls` if those names are explicitly enabled.
+`tools` is an optional non-empty array of distinct tool names. It narrows the role's tool allowlist. Read-only roles have Pi's built-in `read`, `grep`, `find`, and `ls` tools, plus `delegate_read_result` for authorized predecessors. They cannot run shell commands, load arbitrary extensions or MCP tools, or delegate. This restricts what the agent can do; it is not an OS filesystem sandbox. An explicit `PI_DELEGATE_TOOLS` narrows this list further. Write roles use the normal `PI_DELEGATE_TOOLS` defaults and can use `grep`, `find`, or `ls` if those names are explicitly enabled.
 
 `outputSchema` is an optional JSON Schema for the result. The root must be `"type": "object"`. The schema can be at most 16 KiB as JSON and can nest at most 8 schema levels. With a schema, the synthesis pass asks the subagent for one JSON value that matches the schema instead of the fixed text report. The extension validates the value with TypeBox. If the value does not match, the subagent gets one repair prompt that lists the errors. The result then has these fields:
 
@@ -305,9 +305,29 @@ Give a task a `name` and refer to it in another task's `after` list. Names are u
 }
 ```
 
-`after` accepts up to 16 references: names from this call (in any order) or active and recent direct job IDs from earlier calls in the same session. Unknown references and cycles reject the batch before any job starts. `after` controls when jobs start; it does not pass their results to the next task.
+`after` accepts up to 16 references: names from this call (in any order) or active and recent direct job IDs from earlier calls in the same session. Unknown references and cycles reject the batch before any job starts. `after` controls when jobs start and, by default, lets the next worker read those results on demand. It does not change the working directory.
 
 A dependent job waits without taking a worker slot or starting its deadline. By default, it ends as `skipped` if any dependency fails, times out, is cancelled, or is skipped. Set `onFailure: "run"` to run it anyway, with a short note about the failures. `delegate_status` shows `waiting` and the dependency IDs; `delegate_cancel` can cancel a waiting job.
+
+### Read results on demand
+
+With `features.artifacts` enabled (the default), a worker with `after` receives a list of the direct job IDs, short task descriptions and statuses. The worker can call `delegate_read_result({ "id": "w3" })` for any listed ID, including a failed job when `onFailure` is `"run"`. Use the ID in the list, not the task name.
+
+```json
+{
+  "tasks": [
+    { "name": "api", "role": "reviewer", "task": "Check the API contract" },
+    { "name": "tests", "role": "reviewer", "task": "Check coverage" },
+    { "role": "builder", "task": "Fix issues. Read each review as needed.", "after": ["api", "tests"] }
+  ]
+}
+```
+
+Reads return the stored result, including validated JSON or a validation error, without the inline input limits. Normal result capture limits still apply. The tool does not expose transcripts, unrelated jobs or indirect predecessors. A result can contain sensitive data. Adding `after` authorizes sharing it with the destination worker and its model provider if read.
+
+Only explicit `after` entries grant access. Use `inputs` to preload content, or combine both for a short preview and an optional full read. Use `isolation.from` separately to share files. Explicit task and environment tool lists must each include `delegate_read_result` to allow reads. Otherwise the worker still waits, but gets no list or tool. Existing dependency failure notes still apply.
+
+Each eligible process receives a private temporary file of authorized results, removed when the process closes. Child jobs get their own selection. This is not a filesystem sandbox. Read-only workers load only the dedicated result extension, with extension discovery and MCP still off.
 
 ### Pass job results as inputs
 
@@ -330,7 +350,7 @@ If schema validation still fails after repair, the job can finish with `status: 
 
 Content over `maxChars` ends with `[truncated]`. The error line and truncation marker count toward the limit; the task and labels do not. Total input content is capped at 48,000 characters. The last included input is clipped to fit if necessary, and later inputs are omitted.
 
-Results list `inputs` as `{ id, chars }` entries, where `chars` is the content length used, and `omittedInputs` as the IDs omitted by the total cap. Set `features.artifacts` to `false` to disable this option.
+Results list `inputs` as `{ id, chars }` entries, where `chars` is the content length used, and `omittedInputs` as the IDs omitted by the total cap. Set `features.artifacts` to `false` to disable both inputs and on-demand reads.
 
 ### Isolate write tasks in worktrees
 
@@ -478,11 +498,12 @@ One producer returns valid JSON, one gets an impossible schema, and one intentio
 ## Environment settings
 
 - `PI_DELEGATE_PI_BIN` — worker pi binary/path (default: `pi`)
-- `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). Non-isolated depth-one workers that can delegate also get `delegate_apply` and `delegate_cancel` when `features.worktree` is enabled. An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
+- `PI_DELEGATE_TOOLS` — comma-separated subagent tool allowlist (default: `read,write,edit,bash,codemode,tool_search,delegate_report,delegate_tasks` at depth one; `read,write,edit,bash,codemode,tool_search` at depth two, plus `consult_advisor` where eligible at either depth). Non-isolated depth-one workers that can delegate also get `delegate_apply` and `delegate_cancel` when `features.worktree` is enabled. Workers with explicit `after` entries also get `delegate_read_result` when artifacts are enabled. An explicit value replaces these defaults; include `consult_advisor` to permit eligible subagent consultations.
 - `PI_DELEGATE_MAX_ACTIVE_WORKERS` — maximum concurrently running jobs in one parent session (default: `10`)
 - `PI_DELEGATE_MAX_LIVE_WORKERS` — maximum live delegated jobs in one parent session, including subagents that yield their active slot (default: `30`; must be at least the active limit, and at least `2` for nesting or redundant reviews)
 - `PI_DELEGATE_EXTRA_ARGS` — additional CLI arguments for write roles; read-only roles only accept `--offline` from this setting
 - `PI_DELEGATE_WORKTREE` — absolute slot path set for setup and isolated workers, including nested jobs. Do not set it manually.
+- `PI_DELEGATE_RESULTS` — internal: private predecessor snapshot for the current worker. Do not set it manually.
 - `PI_DELEGATE_COORDINATOR_ENDPOINT`, `PI_DELEGATE_WORKER_TOKEN`, `PI_DELEGATE_WORKER_DEPTH`, `PI_DELEGATE_FEATURES`, `PI_DELEGATE_ADVISOR_TIERS` — internal: inherited by workers to use the parent's coordinator and feature flags; do not set them manually
 
 When a resolved profile controls the model or thinking level, conflicting `--provider`, `--model`, and `--thinking` entries are removed from `PI_DELEGATE_EXTRA_ARGS`. Worker mode and session selection flags are ignored. When the task or launcher controls the tool list, conflicting `--tools` entries are removed so extra arguments cannot widen it.

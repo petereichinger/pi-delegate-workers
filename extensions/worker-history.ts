@@ -33,11 +33,15 @@ export function openWorkerHistory(cwd: string, messages: SessionMessageEntry["me
     parentId = id;
     return entry;
   });
+  return openWorkerFile("worker.jsonl", [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
+
+export function openWorkerFile(name: "worker.jsonl" | "results.json", content: string) {
   const directory = mkdtempSync(join(tmpdir(), "pi-delegate-"));
-  const path = join(directory, "worker.jsonl");
+  const path = join(directory, name);
   const dispose = () => rmSync(directory, { recursive: true, force: true, maxRetries: 3 });
   try {
-    writeFileSync(path, [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n", { mode: 0o600 });
+    writeFileSync(path, content, { mode: 0o600 });
   } catch (error) {
     dispose();
     throw error;
