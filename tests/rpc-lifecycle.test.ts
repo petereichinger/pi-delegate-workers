@@ -166,7 +166,7 @@ test("nested worker widget updates stay under their parent and clear on completi
     },
   );
   assert.equal(result.ok, true);
-  assert.ok(widgets.some((lines) => lines?.some((line) => line === "w1.1 child")));
+  assert.ok(widgets.some((lines) => lines?.some((line) => /^ w01\.01 +\[fast\] +󰣪 +\[local\] +child$/.test(line))));
   assert.equal(widgets.at(-1), undefined);
 });
 

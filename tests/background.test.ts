@@ -146,7 +146,7 @@ test("/workers inspects running and finished sessions without changing the compa
   await r.execute({ tasks: [{ task: "Long task instructions", label: "Check refresh", role: "reviewer" }] });
   await until(() => widget?.render(120)[0]?.endsWith("Check refresh") === true);
   assert.equal(widget!.render(120).length, 1);
-  assert.match(widget!.render(120)[0]!, /^\S+ w01 \[blcd\] \S+ Check refresh$/);
+  assert.match(widget!.render(120)[0]!, /^\S+ w01 \[blcd\] \S+ \[baseline\] Check refresh$/);
   assert.doesNotMatch(widget!.render(120)[0]!, /partial evidence|Long task/);
   const closed = r.browse();
   await until(() => !!browser?.render(120).some((line) => line.includes("partial evidence")));

@@ -52,7 +52,7 @@ test("one summary per worker in numeric order with children below their parent",
     state("w3"),
   ]), plain);
   assert.deepEqual(lines, ["w1", "w1.1", "w1.2", "w2", "w2.1", "w3", "w10"].map((id) =>
-    ` ${displayWorkerId(id).padEnd(6)} [fast] 󰣪 Task ${id}`));
+    ` ${displayWorkerId(id).padEnd(6)} [fast] 󰣪 [baseline] Task ${id}`));
   assert.equal(displayWorkerId("w2.10"), "w02.10");
   assert.equal(normalizeWorkerId("01"), "w1");
   assert.equal(normalizeWorkerId("w01.02"), "w1.2");
@@ -66,12 +66,37 @@ test("role icons and short labels stay stable while activity changes in the brow
   for (const [role, icon] of [["implementer", "󰅩"], ["builder", "󰣪"], ["investigator", "󰍉"], ["reviewer", "󰢨"]] as const) {
     const worker = { ...state("w1"), role, status: "running", label: "Trace refresh failures" };
     const [summary] = formatWorkerWidgetLines([workerView(worker)], plain);
-    assert.equal(summary, ` w01 [fast] ${icon} Trace refresh failures`);
+    assert.equal(summary, ` w01 [fast] ${icon} [baseline] Trace refresh failures`);
     const changed = { ...worker, lastActivity: "Searching", latestMessage: "Reading auth.ts" };
-    assert.equal(workerView(changed).summary, summary);
+    assert.equal(formatWorkerWidgetLines([workerView(changed)])[0], summary);
     assert.deepEqual(workerView(changed).details, ["Now: Reading auth.ts", "Last: Searching"]);
     assert.equal(workerView({ ...changed, pause: { status: "paused" } }).status, "paused");
   }
+});
+
+test("all summary columns align across top-level and nested workers by terminal width", () => {
+  const views = workerViews([
+    { ...state("w1"), modelSet: "界", nested: [workerView({ ...state("w1.100"), modelSet: "long-set" })] },
+    { ...state("w2"), status: "done", role: "reviewer", profile: "deep" },
+  ]);
+  const lines = formatWorkerWidgetLines(views);
+  const columnStarts = (line: string) => [...line.matchAll(/\S+/g)].slice(0, 6)
+    .map(({ index }) => visibleWidth(line.slice(0, index)));
+  assert.deepEqual(lines.map(columnStarts), Array.from({ length: 3 }, () => columnStarts(lines[0]!)));
+  assert.deepEqual(new WorkerSessions().rows(views).map((row) => row.summary), lines);
+});
+
+test("widget colors metadata separately and keeps the task description neutral", () => {
+  const view = workerView({ ...state("w1"), status: "error", modelSet: "local" });
+  const spans: [string, string][] = [];
+  formatWorkerWidgetLines([view], (color, text) => {
+    spans.push([color, text]);
+    return text;
+  });
+  assert.deepEqual(spans, [
+    ["error", ""], ["accent", "w01"], ["dim", "[fast]"], ["muted", "󰣪"],
+    ["accent", "[local]"], ["text", "Task w1"],
+  ]);
 });
 
 test("summaries strip control codes, collapse whitespace and fit 100 characters and columns", () => {
@@ -88,11 +113,12 @@ test("summaries strip control codes, collapse whitespace and fit 100 characters 
 test("nested transcripts survive completion and expire with the last 50 sessions", () => {
   const sessions = new WorkerSessions();
   const child = new WorkerSessions((payload) => sessions.receive("w1", payload));
-  const view = workerView(state("w1.1"));
+  const view = workerView({ ...state("w1.1"), modelSet: "local" });
   child.start(view.id).append(["Worker output"]);
   sessions.receive("w1", ["entry", "w2.1", "wrong parent"]);
   child.finish(view);
   assert.deepEqual(sessions.rows([])[0]?.transcript(), ["Worker output"]);
+  assert.match(sessions.rows([])[0]!.summary, /\[local\] Task w1\.1$/);
   for (let id = 2; id <= 51; id++) sessions.finish(workerView(state(`w${id}`)), "Result");
   assert.equal(sessions.rows([]).length, 50);
   assert.equal(sessions.rows([]).some((row) => row.id === view.id), false);

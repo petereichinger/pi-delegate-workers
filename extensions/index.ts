@@ -139,6 +139,7 @@ type WorkerState = {
   activeTools?: Map<string, { name: string; message: string }>;
   label?: string;
   model?: string | null;
+  modelSet?: string;
   lastActivity?: string;
   nested?: WorkerView[];
   children?: WorkerState[];
@@ -826,6 +827,7 @@ export async function runTask(
   };
   state.label = task.label;
   state.model = task.model;
+  state.modelSet = task.modelSet;
   state.status = "starting";
   state.latestMessage = compactActivity(`Starting: ${task.task}`);
   const pause = options.background && (options.workerDepth ?? 1) === 1 && options.coordinatorEndpoint && options.workerToken
@@ -1038,6 +1040,7 @@ async function runReviewGroup(
   const timer = task.timeoutMs === undefined ? undefined : setTimeout(() => deadline.abort(timeout), task.timeoutMs);
   const children = [1, 2].map((index): WorkerState => ({
     id: `${id}.${index}`, task: task.task, label: task.label, role: task.role, profile: task.profile,
+    modelSet: index === 2 && task.alternate ? task.alternate.modelSet : task.modelSet,
     status: "queued", latestMessage: "Waiting for an active slot",
     abortController: new AbortController(), cancelRequested: false,
   }));
@@ -1151,6 +1154,7 @@ export async function scheduleTask(
     role: task.role,
     label: task.label,
     model: task.model,
+    modelSet: task.modelSet,
     status: dependencies.length ? "waiting" : "queued",
     latestMessage: dependencies.length ? `Waiting for ${dependencies.join(", ")}` : "Waiting for an active slot",
     abortController,
@@ -1329,7 +1333,7 @@ export default function delegateWorkersExtension(pi: ExtensionAPI) {
     if (lifetime.signal.aborted) return;
     const views = workerViews([...workers.values(), ...queued.values()]);
     if (ctx.mode === "tui") {
-      const summaries = views.map((view) => view.summary).join("\n");
+      const summaries = JSON.stringify([views.map((view) => view.status), formatWorkerWidgetLines(views)]);
       if (lastSummaries === summaries) return;
       lastSummaries = summaries;
     }

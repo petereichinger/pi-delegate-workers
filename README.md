@@ -442,7 +442,7 @@ Lookup by ID also covers the last 50 finished jobs in the current session. Sessi
 
 ### Inspect workers
 
-The widget shows one line per active or queued worker: state icon, zero-padded job ID, profile, role icon, and a short task description. Columns are padded, so descriptions start at the same position. The color of the state icon shows the state; `/workers` shows its name. Job IDs such as `w01` and `w01.02` are accepted by `/cancel-worker` and the delegate tools as `w1` and `w1.2`. The entire line fits in 100 characters or the available terminal width, whichever is smaller. A task may supply a `label` of 1–72 characters for a concise description. Otherwise the widget shortens the task text. The label does not change the prompt or the dependency `name`.
+The widget shows one line per active or queued worker: state icon, zero-padded job ID, profile, role icon, model set, and a short task description. Each segment starts in the same column across the visible worker rows. `[baseline]` means no named model set is in use. The state icon and worker metadata use theme colors; the task description uses the normal text color. `/workers` shows the state name. Job IDs such as `w01` and `w01.02` are accepted by `/cancel-worker` and the delegate tools as `w1` and `w1.2`. The entire line fits in 100 characters or the available terminal width, whichever is smaller. A task may supply a `label` of 1–72 characters for a concise description. Otherwise the widget shortens the task text. The label does not change the prompt or the dependency `name`.
 
 In the TUI, run **`/workers`** to see the same summary and two detail lines for each active or recent worker. Nested workers and replica reviews have their own rows.
 
