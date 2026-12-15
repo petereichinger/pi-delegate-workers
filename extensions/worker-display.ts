@@ -29,6 +29,7 @@ export type WorkerView = Omit<WorkerRow, "transcript" | "summary"> & {
   status: WorkerUiState;
   badges: [id: string, profile: string, role: string, modelSet: string];
   description: string;
+  activity: string;
 };
 type DisplayState = {
   id: string;
@@ -40,6 +41,7 @@ type DisplayState = {
   modelSet?: string;
   status: string;
   latestMessage: string;
+  activeTools?: ReadonlyMap<string, { name: string; message: string }>;
   lastActivity?: string;
   pause?: { status?: string };
   waitingForReply?: boolean;
@@ -66,14 +68,41 @@ export function displayWorkerId(id: string) {
 const PROFILE_LABELS = { fast: "fast", balanced: "blcd", deep: "deep" } as const;
 const pad = (text: string, width: number) => text + " ".repeat(Math.max(0, width - visibleWidth(text)));
 
+function shortActivity(worker: DisplayState, status: WorkerUiState): string {
+  if (status === "reply") return "Waiting for reply";
+  if (status === "queued") return "Waiting for slot";
+  if (status === "waiting" || status === "preparing") return clean(worker.latestMessage) || "Waiting";
+  if (status !== "working" && status !== "synthesizing") return status[0]!.toUpperCase() + status.slice(1);
+  const tool = worker.activeTools && [...worker.activeTools.values()].at(-1);
+  if (!tool) {
+    if (worker.latestMessage === "Cancelling") return "Cancelling";
+    if (status === "synthesizing") return "Synthesizing";
+    return "Thinking";
+  }
+  switch (tool.name) {
+    case "read":
+    case "edit":
+    case "write": return clean(tool.message).replace(/^([A-Za-z]+ ).*[\\/]/, "$1");
+    case "grep":
+    case "find": return "Searching";
+    case "bash": {
+      const command = tool.message.slice("Running ".length);
+      if (/^(?:npm|pnpm|yarn|bun|cargo|go) (?:run )?test\b|^(?:pytest|vitest|jest)\b/.test(command)) return "Running tests";
+      if (/^(?:rg|grep|fd|find)\b/.test(command)) return "Searching";
+      return "Running command";
+    }
+    default: return "Using " + clean(tool.name);
+  }
+}
+
 export function workerView(worker: DisplayState): WorkerView {
   const state = worker.status === "cancelled" ? worker.status : worker.pause?.status ?? (worker.waitingForReply ? "reply" : worker.status);
   const status = Object.hasOwn(WORKER_STATE_STYLES, state) ? state as WorkerUiState : "working";
   const badges: WorkerView["badges"] = [
     displayWorkerId(worker.id),
-    `[${clean(PROFILE_LABELS[worker.profile as keyof typeof PROFILE_LABELS] ?? worker.profile)}]`,
+    clean(PROFILE_LABELS[worker.profile as keyof typeof PROFILE_LABELS] ?? worker.profile),
     WORKER_ROLE_POLICY[worker.role].icon,
-    `[${clean(worker.modelSet ?? "baseline")}]`,
+    clean(worker.modelSet ?? "baseline"),
   ];
   const activity = status === "pausing" ? "Waiting for the current turn to stop"
     : status === "paused" ? "Paused until resumed"
@@ -83,6 +112,7 @@ export function workerView(worker: DisplayState): WorkerView {
   return {
     id: worker.id, status,
     badges,
+    activity: shortActivity(worker, status),
     description: clip(clean(worker.label || worker.task), 100),
     details: [
       clip(`${["done", "cancelled", "timed out", "error", "skipped"].includes(status) ? "Result" : "Now"}: ${activity}`, 240),
@@ -104,22 +134,30 @@ export function workerViews(states: DisplayState[]): WorkerView[] {
 
 type Foreground = (color: typeof WORKER_STATE_STYLES[WorkerUiState]["fg"] | "text" | "dim", text: string) => string;
 
-export function formatWorkerWidgetLines(views: WorkerView[], fg: Foreground = (_, text) => text): string[] {
-  const badgeColors = ["accent", "dim", "muted", "accent"] as const;
-  const rows = views.map(({ badges, description, status }) => {
-    const { icon, fg: stateColor } = WORKER_STATE_STYLES[status];
-    return { columns: [icon, ...badges], colors: [stateColor, ...badgeColors], description };
+export function formatWorkerWidgetLines(views: WorkerView[], fg: Foreground = (_, text) => text, width = 100): string[] {
+  const limit = Math.min(width, 100);
+  const rows = views.map(({ badges: [id, profile, role, modelSet], description, status, activity }) => {
+    const { icon, fg: color } = WORKER_STATE_STYLES[status];
+    return { icon, color, id, role, profile, modelSet, description, activity };
   });
-  const widths = [0, 0, 0, 0, 0];
-  for (const { columns } of rows) {
-    columns.forEach((value, i) => { widths[i] = Math.max(widths[i]!, visibleWidth(value)); });
-  }
-  return rows.map(({ columns, colors, description }) => {
-    const padded = columns.map((value, i) => pad(value, widths[i]!));
-    const prefix = padded.join(" ") + " ";
-    const task = clip(description, Math.max(1, 100 - Math.max(prefix.length, visibleWidth(prefix))));
-    const styled = padded.map((value, i) => fg(colors[i]!, value));
-    return truncateToWidth([...styled, fg("text", task)].join(" "), 100, "…");
+  const widest = (key: "icon" | "id" | "role" | "profile" | "modelSet" | "description") =>
+    Math.max(0, ...rows.map((row) => visibleWidth(row[key])));
+  const iconWidth = widest("icon"), idWidth = widest("id"), roleWidth = widest("role");
+  const profileWidth = widest("profile"), setWidth = widest("modelSet");
+  const available = limit - iconWidth - idWidth - roleWidth - profileWidth - setWidth - 9;
+  const taskWidth = Math.min(widest("description"), 40, Math.max(8, available - 19));
+  const activityWidth = available - taskWidth - 3;
+  return rows.map(({ icon, color, id, role, profile, modelSet, description, activity }) => {
+    const identity = [fg(color, pad(icon, iconWidth)), fg("accent", pad(id, idWidth)), fg("muted", pad(role, roleWidth))].join(" ");
+    const routing = fg("dim", "[" + pad(profile, profileWidth) + " · ") + fg("accent", modelSet) + fg("dim", "]")
+      + " ".repeat(setWidth - visibleWidth(modelSet));
+    const prefix = identity + " " + routing;
+    const task = clip(description, activityWidth > 0 ? taskWidth : Math.max(1, available));
+    const extra = Math.max(0, task.length - visibleWidth(task));
+    const body = activityWidth > 0
+      ? fg("text", pad(task, taskWidth)) + fg("dim", " │ ") + fg("muted", clip(activity, Math.max(1, activityWidth - extra)))
+      : fg("text", task);
+    return truncateToWidth(prefix + " " + body, limit, "…");
   });
 }
 
@@ -129,11 +167,12 @@ function parseView(json: string, parent: string): WorkerView | undefined {
   if (!view || typeof view.id !== "string" || !view.id.startsWith(parent + ".") || !/^w\d+\.\d+$/.test(view.id) ||
       typeof view.status !== "string" || !Object.hasOwn(WORKER_STATE_STYLES, view.status) ||
       !Array.isArray(view.badges) || view.badges.length !== 4 || !view.badges.every((badge) => typeof badge === "string") ||
-      typeof view.description !== "string" || !Array.isArray(view.details) || view.details.length !== 2 ||
+      typeof view.activity !== "string" || typeof view.description !== "string" || !Array.isArray(view.details) || view.details.length !== 2 ||
       !view.details.every((detail) => typeof detail === "string")) return;
   return {
     id: view.id, status: view.status,
     badges: [clip(view.badges[0], 100), clip(view.badges[1], 100), clip(view.badges[2], 100), clip(view.badges[3], 100)],
+    activity: clip(view.activity, 100),
     description: clip(view.description, 100),
     details: [clip(view.details[0], 240), clip(view.details[1], 240)],
   };

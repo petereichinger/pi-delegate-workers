@@ -15,7 +15,7 @@ import {
   type ExtensionContext,
   type Theme,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Spacer, Text, TruncatedText, truncateToWidth } from "@earendil-works/pi-tui";
+import { Box, Container, Spacer, Text, TruncatedText } from "@earendil-works/pi-tui";
 import { addAbortListener } from "node:events";
 import { stripVTControlCharacters } from "node:util";
 import { Type } from "typebox";
@@ -716,8 +716,7 @@ function showWidget(ctx: ExtensionContext, views: WorkerView[]) {
     ctx.ui.setWidget("delegate-workers", undefined);
   } else if (ctx.mode === "tui") {
     ctx.ui.setWidget("delegate-workers", (_tui, theme) => ({
-      render: (width) => formatWorkerWidgetLines(views, (color, line) => theme.fg(color, line))
-        .map((line) => truncateToWidth(line, width, "…")),
+      render: (width) => formatWorkerWidgetLines(views, (color, line) => theme.fg(color, line), width),
       invalidate() {},
     }), { placement: "aboveEditor" });
   } else {
