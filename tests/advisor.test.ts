@@ -13,7 +13,6 @@ import {
   nextAdvisorThinkingLevel,
   readAdvisorSetting,
   registerAdvisor,
-  routeWorkerTiers,
   saveAdvisorSetting,
 } from "../extensions/advisor.ts";
 import { DEFAULT_FEATURES, FEATURES_ENV, decodeDelegateConfig, delegateConfigLoader, mergeDelegateConfigs } from "../extensions/config.ts";
@@ -26,13 +25,18 @@ const models = [
   { provider: "test", id: "plain", reasoning: false },
 ] as Model<Api>[];
 const tiers: DelegateTierConfig[] = [
-  { id: "small", model: "test/small", thinkingLevel: "low" },
-  { id: "large", model: "test/large", thinkingLevel: "high" },
-  { id: "review", model: "test/large", thinkingLevel: "max", advisorOnly: true },
+  { id: "fast", model: "test/small", thinkingLevel: "low" },
+  { id: "deep", model: "test/large", thinkingLevel: "high" },
+  { id: "advisor", model: "test/large", thinkingLevel: "max" },
 ];
 const config = mergeDelegateConfigs([decodeDelegateConfig({
   defaultModelSet: "team",
-  modelSets: { team: { tiers, profiles: { fast: "small", balanced: "large", deep: "large" } } },
+  version: 2,
+  modelSets: { team: {
+    advisor: { model: "test/large", thinkingLevel: "max" },
+    deep: { model: "test/large", thinkingLevel: "high" },
+    fast: { model: "test/small", thinkingLevel: "low" },
+  } },
 }).value]);
 
 type RegisteredTool = Parameters<ExtensionAPI["registerTool"]>[0];
@@ -106,13 +110,13 @@ test("advisor settings default to auto and persist auto and explicit tiers", asy
   await isolated(async (dir) => {
     const path = join(dir, "nested", "advisor.json");
     assert.equal(await readAdvisorSetting(path), "auto");
-    for (const value of ["team/review", "auto"]) {
+    for (const value of ["team/advisor", "auto"]) {
       await saveAdvisorSetting(value, path);
       assert.equal(await readAdvisorSetting(path), value);
       assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { advisor: value });
       if (process.platform !== "win32") assert.equal((await stat(path)).mode & 0o777, 0o600);
     }
-    await assert.rejects(saveAdvisorSetting("team/review/extra", path), /Expected auto or/);
+    await assert.rejects(saveAdvisorSetting("team/advisor/extra", path), /Expected auto or/);
     assert.equal(await readAdvisorSetting(path), "auto");
     await writeFile(path, '{"advisor":"invalid"}');
     await assert.rejects(readAdvisorSetting(path), /Cannot read advisor setting/);
@@ -130,16 +134,16 @@ test("main advisor obeys a persisted explicit selection across registrations", a
   await isolated(async () => {
     const first = harness();
     registerAdvisor(first.pi);
-    await first.commands.get("advisor")!.handler("team/review", first.ctx as any);
-    assert.equal(await readAdvisorSetting(), "team/review");
+    await first.commands.get("advisor")!.handler("team/advisor", first.ctx as any);
+    assert.equal(await readAdvisorSetting(), "team/advisor");
     const second = harness();
     registerAdvisor(second.pi);
     const result = await second.consult({ question: "Which invariant?" });
-    assert.deepEqual(result.details, { model: "test/large", thinkingLevel: "max", tier: "review" });
+    assert.deepEqual(result.details, { model: "test/large", thinkingLevel: "max", tier: "advisor" });
     assert.equal(second.calls.length, 1);
     assert.equal(second.calls[0]!.options.reasoning, "max");
     await second.commands.get("advisor")!.handler("team/missing", second.ctx as any);
-    assert.equal(await readAdvisorSetting(), "team/review");
+    assert.equal(await readAdvisorSetting(), "team/advisor");
     assert.equal(second.notifications.at(-1)!.level, "error");
     await second.commands.get("advisor")!.handler("auto", second.ctx as any);
     assert.equal(await readAdvisorSetting(), "auto");
@@ -177,9 +181,9 @@ test("worker advisor defaults to next tier, permits jumps, and rejects current o
     const h = harness();
     registerAdvisor(h.pi, tiers.slice(1));
     assert.equal(h.commands.has("advisor"), false);
-    assert.deepEqual((await h.consult({ question: "Next?" })).details, { model: "test/large", thinkingLevel: "high", tier: "large" });
-    assert.deepEqual((await h.consult({ question: "Jump?", target: "review" })).details, { model: "test/large", thinkingLevel: "max", tier: "review" });
-    for (const target of ["small", "unknown"]) {
+    assert.deepEqual((await h.consult({ question: "Next?" })).details, { model: "test/large", thinkingLevel: "high", tier: "deep" });
+    assert.deepEqual((await h.consult({ question: "Jump?", target: "advisor" })).details, { model: "test/large", thinkingLevel: "max", tier: "advisor" });
+    for (const target of ["fast", "unknown"]) {
       await assert.rejects(h.consult({ question: "Down?", target }), /must be a higher tier/);
     }
     assert.equal(h.calls.length, 2);
@@ -244,10 +248,9 @@ test("advisor context bounds excerpts and retains recent text", () => {
   assert.match(context, /…/);
 });
 
-test("tier aliases route workers and higher advisors obey global and per-task tool allowlists", async () => {
+test("fixed ranks route workers and higher advisors obey global and per-task tool allowlists", async () => {
   await isolated(async () => {
     const h = harness();
-    assert.deepEqual(routeWorkerTiers(config, "team", "fast"), { tier: tiers[0], higherTiers: tiers.slice(1) });
     const route = (profile: "fast" | "deep", tools?: string[]) => routeTasks(h.ctx, [{ task: "inspect", role: "builder", profile, tools }], config)[0]!;
     assert.equal(route("fast").model, "test/small");
     assert.deepEqual(route("fast").advisorTiers, tiers.slice(1));

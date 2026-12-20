@@ -10,13 +10,7 @@ import {
 import { DEFAULT_ISOLATION, DEFAULT_FEATURES, type ResolvedDelegateConfig } from "../extensions/config.ts";
 
 const config: ResolvedDelegateConfig = {
-  version: 1,
-  defaultProfile: "balanced",
-  profiles: {
-    fast: { model: "test/small", thinkingLevel: "low" },
-    balanced: {},
-    deep: { model: "test/large", thinkingLevel: "max" },
-  },
+  version: 2,
   modelSets: {},
   parentModelRoutes: [],
   features: { ...DEFAULT_FEATURES },
@@ -94,7 +88,17 @@ test("cancels a worker only once", () => {
   assert.equal(requestWorkerCancellation(state), false);
 });
 
-test("routes tasks through explicit and default profiles", () => {
+test("routes tasks through explicit and default profiles", (t) => {
+  allowConsultation(t);
+  const withSet: ResolvedDelegateConfig = {
+    ...config,
+    defaultModelSet: "team",
+    modelSets: { team: {
+      fast: { model: "test/small", thinkingLevel: "low" },
+      balanced: { model: "test/small", thinkingLevel: "medium" },
+      deep: { model: "test/large", thinkingLevel: "max" },
+    } },
+  };
   const routed = routeTasks(
     contextWithModels(),
     [
@@ -102,22 +106,38 @@ test("routes tasks through explicit and default profiles", () => {
       { task: "routine", role: "builder" },
       { task: "architecture", role: "builder", profile: "deep" },
     ],
-    config,
+    withSet,
   );
+
+  assert.deepEqual(
+    routeTasks(contextWithModels(), [{ task: "baseline", role: "builder" }], config),
+    [{ task: "baseline", role: "builder", profile: "balanced", modelSetSource: "none" }],
+  );
+  assert.throws(() => routeTasks(contextWithModels(), [
+    { task: "advisor cannot work", role: "builder", profile: "advisor" as any },
+  ], withSet), /Invalid worker profile: advisor/);
 
   assert.deepEqual(routed, [
     {
       task: "lookup", role: "builder",
       profile: "fast",
-      modelSetSource: "none",
+      modelSet: "team", modelSetSource: "default",
       model: "test/small",
       thinkingLevel: "low",
+      advisorTiers: [
+        { id: "balanced", model: "test/small", thinkingLevel: "medium" },
+        { id: "deep", model: "test/large", thinkingLevel: "max" },
+      ],
     },
-    { task: "routine", role: "builder", profile: "balanced", modelSetSource: "none" },
+    {
+      task: "routine", role: "builder", profile: "balanced", modelSet: "team",
+      modelSetSource: "default", model: "test/small", thinkingLevel: "medium",
+      advisorTiers: [{ id: "deep", model: "test/large", thinkingLevel: "max" }],
+    },
     {
       task: "architecture", role: "builder",
       profile: "deep",
-      modelSetSource: "none",
+      modelSet: "team", modelSetSource: "default",
       model: "test/large",
       thinkingLevel: "max",
     },
@@ -189,10 +209,8 @@ test("routes optional task deadlines and rejects invalid durations", () => {
 test("rejects model-specific unsupported thinking levels before spawn", () => {
   const invalid: ResolvedDelegateConfig = {
     ...config,
-    profiles: {
-      ...config.profiles,
-      fast: { model: "test/small", thinkingLevel: "max" },
-    },
+    defaultModelSet: "team",
+    modelSets: { team: { fast: { model: "test/small", thinkingLevel: "max" } } },
   };
 
   assert.throws(
@@ -208,7 +226,7 @@ test("rejects model-specific unsupported thinking levels before spawn", () => {
 
 function allowConsultation(t: TestContext) {
   const previous = process.env.PI_DELEGATE_TOOLS;
-  process.env.PI_DELEGATE_TOOLS = "consult_advisor";
+  process.env.PI_DELEGATE_TOOLS = "read,consult_advisor";
   t.after(() => {
     if (previous === undefined) delete process.env.PI_DELEGATE_TOOLS;
     else process.env.PI_DELEGATE_TOOLS = previous;
@@ -221,8 +239,8 @@ test("selects a model set from the current parent model before the default", (t)
     ...config,
     defaultModelSet: "diverse",
     modelSets: {
-      claude: { profiles: { fast: { model: "test/large", thinkingLevel: "max" } } },
-      diverse: { profiles: { fast: { thinkingLevel: "medium" } } },
+      claude: { fast: { model: "test/large", thinkingLevel: "max" }, deep: { model: "test/large", thinkingLevel: "max" } },
+      diverse: { fast: { model: "test/small", thinkingLevel: "medium" } },
     },
     parentModelRoutes: [
       { models: ["anthropic/claude-*"], modelSet: "claude" },
@@ -260,14 +278,13 @@ test("selects a model set from the current parent model before the default", (t)
   }
 });
 
-test("task model set overrides automatic routing and overlays the baseline profile", (t) => {
-  allowConsultation(t);
+test("task model set overrides automatic routing without inheriting another set", () => {
   const routedConfig: ResolvedDelegateConfig = {
     ...config,
     defaultModelSet: "claude",
     modelSets: {
-      claude: { profiles: { fast: { model: "test/large" } } },
-      diverse: { profiles: { fast: { thinkingLevel: "medium" } } },
+      claude: { fast: { model: "test/large" } },
+      diverse: { fast: { model: "test/small", thinkingLevel: "medium" } },
     },
   };
 
@@ -284,7 +301,6 @@ test("task model set overrides automatic routing and overlays the baseline profi
       modelSetSource: "task",
       model: "test/small",
       thinkingLevel: "medium",
-      advisorTiers: [{ id: "deep", model: "test/large", thinkingLevel: "max" }],
     }],
   );
   assert.throws(
@@ -307,19 +323,17 @@ test("task model set overrides automatic routing and overlays the baseline profi
       modelSet: "claude",
       modelSetSource: "default",
       model: "test/large",
-      thinkingLevel: "low",
-      advisorTiers: [{ id: "deep", model: "test/large", thinkingLevel: "max" }],
     }],
   );
 });
 
-test("model-set null values clear baseline worker routing", () => {
+test("model-set null values use startup defaults", () => {
   const routedConfig: ResolvedDelegateConfig = {
     ...config,
     defaultModelSet: "startup-defaults",
     modelSets: {
       "startup-defaults": {
-        profiles: { fast: { model: null, thinkingLevel: null } },
+        fast: { model: null, thinkingLevel: null },
       },
     },
   };

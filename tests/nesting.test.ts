@@ -5,9 +5,7 @@ import { createWorkerCoordinator, resumeWorkerSlot, yieldWorkerSlot } from "../e
 import delegateWorkersExtension from "../extensions/index.ts";
 
 const config = {
-  version: 1,
-  defaultProfile: "balanced",
-  profiles: { fast: {}, balanced: {}, deep: {} },
+  version: 2,
   modelSets: {},
   parentModelRoutes: [],
 } as const;

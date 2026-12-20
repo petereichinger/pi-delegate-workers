@@ -18,21 +18,20 @@ test("live model overrides are independent and take priority over the shared ove
   await assert.rejects(liveRoute("artifacts", { PI_DELEGATE_LIVE_MODEL: "invalid" }), /provider\/model/);
 });
 
-test("live tests use the configured fast profile, including default model set and tier overrides", async (t) => {
+test("live tests use the configured fast profile, from the default model set", async (t) => {
   let config = mergeDelegateConfigs([]);
   t.mock.method(delegateConfigLoader, "load", async () => ({ config }));
   assert.equal((await liveRoute("worktree", {})).model, undefined);
   config = mergeDelegateConfigs([{
-    profiles: { fast: { thinkingLevel: "low" } },
+    version: 2,
     defaultModelSet: "team",
-    modelSets: { team: { profiles: { fast: { model: "provider/fast" } } } },
+    modelSets: { team: { fast: { model: "provider/fast", thinkingLevel: "low" } } },
   }]);
   assert.deepEqual(await liveRoute("artifacts", {}), {
     profile: "fast", modelSet: "team", modelSetSource: "default", model: "provider/fast", thinkingLevel: "low",
   });
   config.modelSets.team = {
-    tiers: [{ id: "small", model: "provider/small", thinkingLevel: "medium" }],
-    profileTiers: { fast: "small" },
+    fast: { model: "provider/small", thinkingLevel: "medium" },
   };
   const tier = await liveRoute("worktree", {});
   assert.equal(tier.model, "provider/small");

@@ -6,9 +6,7 @@ import { ADVISOR_TOOL } from "../extensions/advisor.ts";
 import { DEFAULT_ISOLATION, DEFAULT_FEATURES, FEATURES_ENV, type ResolvedDelegateConfig } from "../extensions/config.ts";
 
 const config: ResolvedDelegateConfig = {
-  version: 1,
-  defaultProfile: "balanced",
-  profiles: { fast: {}, balanced: {}, deep: {} },
+  version: 2,
   modelSets: {},
   parentModelRoutes: [],
   features: { ...DEFAULT_FEATURES },
@@ -153,10 +151,10 @@ test("replicas requires the feature and a top-level read-only role", () => {
 test("replicas skip identical and unavailable alternatives and use the first reviewer's advisor tiers", () => {
   const ctx = { modelRegistry: { find: (_provider: string, id: string) => id !== "missing" ? { id } : undefined } } as any;
   const sets = {
-    primary: { profiles: { balanced: { model: "test/a" }, deep: { model: "test/expert" } } },
-    same: { profiles: { balanced: { model: "test/a" } } },
-    unavailable: { profiles: { balanced: { model: "test/missing" } } },
-    different: { profiles: { balanced: { model: "other/a" } } },
+    primary: { balanced: { model: "test/a" }, deep: { model: "test/expert" } },
+    same: { balanced: { model: "test/a" } },
+    unavailable: { balanced: { model: "test/missing" } },
+    different: { balanced: { model: "other/a" } },
   };
   const route = () => routeTasks(ctx, [{ task: "inspect", role: "reviewer", replicas: true, modelSet: "primary" }], {
     ...config, modelSets: sets,

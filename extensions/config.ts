@@ -14,23 +14,21 @@ export const THINKING_LEVELS = [
 ] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 
-export type DelegateProfileConfig = {
+export const TIER_NAMES = [...PROFILE_NAMES, "advisor"] as const;
+export type TierName = (typeof TIER_NAMES)[number];
+
+export type DelegateTierSettings = {
   model?: string | null;
   thinkingLevel?: ThinkingLevel | null;
 };
 
 export type DelegateTierConfig = {
-  id: string;
+  id: TierName;
   model: string;
   thinkingLevel?: ThinkingLevel;
-  advisorOnly?: boolean;
 };
 
-export type DelegateModelSetConfig = {
-  tiers?: DelegateTierConfig[];
-  profiles?: Partial<Record<ProfileName, DelegateProfileConfig>>;
-  profileTiers?: Partial<Record<ProfileName, string>>;
-};
+export type DelegateModelSetConfig = Partial<Record<TierName, DelegateTierSettings | null>>;
 
 export const FEATURE_NAMES = [
   "nesting",
@@ -78,9 +76,7 @@ export const DEFAULT_ISOLATION: IsolationConfig = {
 };
 
 export type DelegateConfig = {
-  version?: 1;
-  defaultProfile?: ProfileName;
-  profiles?: Partial<Record<ProfileName, DelegateProfileConfig>>;
+  version: 2;
   defaultModelSet?: string | null;
   modelSets?: Record<string, DelegateModelSetConfig | null>;
   parentModelRoutes?: ParentModelRoute[] | null;
@@ -89,9 +85,7 @@ export type DelegateConfig = {
 };
 
 export type ResolvedDelegateConfig = {
-  version: 1;
-  defaultProfile: ProfileName;
-  profiles: Record<ProfileName, DelegateProfileConfig>;
+  version: 2;
   defaultModelSet?: string;
   modelSets: Record<string, DelegateModelSetConfig>;
   parentModelRoutes: ParentModelRoute[];
@@ -109,21 +103,17 @@ export type LoadedDelegateConfig = {
   };
 };
 
-const PROFILE_NAME_SET = new Set<string>(PROFILE_NAMES);
+const TIER_NAME_SET = new Set<string>(TIER_NAMES);
 const THINKING_LEVEL_SET = new Set<string>(THINKING_LEVELS);
 const ROOT_FIELDS = new Set([
   "version",
-  "defaultProfile",
-  "profiles",
   "defaultModelSet",
   "modelSets",
   "parentModelRoutes",
   "features",
   "isolation",
 ]);
-const PROFILE_FIELDS = new Set(["model", "thinkingLevel"]);
-const MODEL_SET_FIELDS = new Set(["profiles", "tiers"]);
-const TIER_FIELDS = new Set(["id", "model", "thinkingLevel", "advisorOnly"]);
+const TIER_FIELDS = new Set(["model", "thinkingLevel"]);
 const ROUTE_FIELDS = new Set(["models", "modelSet"]);
 const FEATURE_NAME_SET = new Set<string>(FEATURE_NAMES);
 const MODEL_SET_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -136,40 +126,44 @@ function objectValue(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function decodeProfile(
-  rawProfile: unknown,
+function decodeTierSettings(
+  rawTier: unknown,
   label: string,
   warnings: string[],
-): DelegateProfileConfig {
-  const profile = objectValue(rawProfile, label);
-  for (const field of Object.keys(profile)) {
-    if (!PROFILE_FIELDS.has(field)) {
+): DelegateTierSettings {
+  const tier = objectValue(rawTier, label);
+  for (const field of Object.keys(tier)) {
+    if (!TIER_FIELDS.has(field)) {
       warnings.push(`unknown ${label} field ignored: ${field}`);
     }
   }
 
-  const decoded: DelegateProfileConfig = {};
-  if (profile.model !== undefined) {
-    if (profile.model === null) {
+  if (Object.hasOwn(tier, "advisorOnly")) {
+    throw new TypeError(`${label}.advisorOnly is not supported in version 2; use the advisor tier`);
+  }
+
+  const decoded: DelegateTierSettings = {};
+  if (tier.model !== undefined) {
+    if (tier.model === null) {
       decoded.model = null;
     } else if (
-      typeof profile.model === "string" &&
-      MODEL_PATTERN.test(profile.model)
+      typeof tier.model === "string" &&
+      MODEL_PATTERN.test(tier.model)
     ) {
-      decoded.model = profile.model;
+      decoded.model = tier.model;
     } else {
       throw new TypeError(`${label}.model must be null or a provider/model string`);
     }
   }
 
-  if (profile.thinkingLevel !== undefined) {
-    if (profile.thinkingLevel === null) {
+  if (tier.thinkingLevel !== undefined) {
+    if (tier.thinkingLevel === null) {
       decoded.thinkingLevel = null;
     } else if (
-      typeof profile.thinkingLevel === "string" &&
-      THINKING_LEVEL_SET.has(profile.thinkingLevel)
+      typeof tier.thinkingLevel === "string" &&
+      THINKING_LEVEL_SET.has(tier.thinkingLevel)
     ) {
-      decoded.thinkingLevel = profile.thinkingLevel as ThinkingLevel;
+      decoded.thinkingLevel = tier.thinkingLevel as ThinkingLevel;
     } else {
       throw new TypeError(
         `${label}.thinkingLevel must be null or one of: ${THINKING_LEVELS.join(", ")}`,
@@ -177,27 +171,6 @@ function decodeProfile(
     }
   }
 
-  return decoded;
-}
-
-function decodeProfiles(
-  rawProfiles: unknown,
-  label: string,
-  warnings: string[],
-): Partial<Record<ProfileName, DelegateProfileConfig>> {
-  const profiles = objectValue(rawProfiles, label);
-  const decoded: Partial<Record<ProfileName, DelegateProfileConfig>> = {};
-  for (const [name, rawProfile] of Object.entries(profiles)) {
-    if (!PROFILE_NAME_SET.has(name)) {
-      warnings.push(`unknown ${label} profile ignored: ${name}`);
-      continue;
-    }
-    decoded[name as ProfileName] = decodeProfile(
-      rawProfile,
-      `${label}.${name}`,
-      warnings,
-    );
-  }
   return decoded;
 }
 
@@ -210,78 +183,34 @@ function decodeModelSetName(value: unknown, label: string): string {
   return value;
 }
 
-function decodeTiers(
-  value: unknown,
-  label: string,
-  warnings: string[],
-): DelegateTierConfig[] {
-  if (!Array.isArray(value)) throw new TypeError(`${label} must be an array`);
-  const ids = new Set<string>();
-  return value.map((rawTier, index) => {
-    const tierLabel = `${label}[${index}]`;
-    const tier = objectValue(rawTier, tierLabel);
-    for (const field of Object.keys(tier)) {
-      if (!TIER_FIELDS.has(field)) {
-        warnings.push(`unknown ${tierLabel} field ignored: ${field}`);
-      }
-    }
-    const id = decodeModelSetName(tier.id, `${tierLabel}.id`);
-    if (ids.has(id)) throw new TypeError(`${label} contains duplicate tier id: ${id}`);
-    ids.add(id);
-    if (typeof tier.model !== "string" || !MODEL_PATTERN.test(tier.model)) {
-      throw new TypeError(`${tierLabel}.model must be a provider/model string`);
-    }
-    const decoded: DelegateTierConfig = { id, model: tier.model };
-    if (tier.thinkingLevel !== undefined) {
-      if (typeof tier.thinkingLevel !== "string" || !THINKING_LEVEL_SET.has(tier.thinkingLevel)) {
-        throw new TypeError(`${tierLabel}.thinkingLevel must be one of: ${THINKING_LEVELS.join(", ")}`);
-      }
-      decoded.thinkingLevel = tier.thinkingLevel as ThinkingLevel;
-    }
-    if (tier.advisorOnly !== undefined) {
-      if (typeof tier.advisorOnly !== "boolean") {
-        throw new TypeError(`${tierLabel}.advisorOnly must be a boolean`);
-      }
-      decoded.advisorOnly = tier.advisorOnly;
-    }
-    return decoded;
-  });
-}
-
 function decodeModelSet(
   value: unknown,
   label: string,
   warnings: string[],
 ): DelegateModelSetConfig {
   const modelSet = objectValue(value, label);
-  for (const field of Object.keys(modelSet)) {
-    if (!MODEL_SET_FIELDS.has(field)) {
-      warnings.push(`unknown ${label} field ignored: ${field}`);
-    }
-  }
   const decoded: DelegateModelSetConfig = {};
-  if (modelSet.tiers !== undefined) {
-    decoded.tiers = decodeTiers(modelSet.tiers, `${label}.tiers`, warnings);
-  }
-  if (modelSet.profiles !== undefined) {
-    const profiles = objectValue(modelSet.profiles, `${label}.profiles`);
-    decoded.profiles = {};
-    for (const [name, profile] of Object.entries(profiles)) {
-      if (!PROFILE_NAME_SET.has(name)) {
-        warnings.push(`unknown ${label}.profiles profile ignored: ${name}`);
-        continue;
-      }
-      const profileName = name as ProfileName;
-      const profileLabel = `${label}.profiles.${name}`;
-      if (typeof profile === "string") {
-        decoded.profileTiers ??= {};
-        decoded.profileTiers[profileName] = decodeModelSetName(profile, profileLabel);
-      } else {
-        decoded.profiles[profileName] = decodeProfile(profile, profileLabel, warnings);
-      }
+  for (const [name, rawTier] of Object.entries(modelSet)) {
+    if (!TIER_NAME_SET.has(name)) {
+      throw new TypeError(`${label} has an unknown tier: ${name}; use ${TIER_NAMES.join(", ")}`);
     }
+    decoded[name as TierName] = rawTier === null ? null : decodeTierSettings(rawTier, `${label}.${name}`, warnings);
   }
   return decoded;
+}
+
+export function decodeAdvisorTiers(value: unknown): DelegateTierConfig[] {
+  if (!Array.isArray(value)) throw new TypeError("Advisor tiers must be an array");
+  return value.map((entry, index) => {
+    const label = `Advisor tiers[${index}]`;
+    const tier = objectValue(entry, label);
+    if (typeof tier.id !== "string" || !TIER_NAME_SET.has(tier.id)) {
+      throw new TypeError(`${label}.id must be one of: ${TIER_NAMES.join(", ")}`);
+    }
+    const { model, thinkingLevel } = decodeTierSettings({ model: tier.model, thinkingLevel: tier.thinkingLevel }, label, []);
+    if (!model) throw new TypeError(`${label}.model must be a provider/model string`);
+    return { id: tier.id as TierName, model, ...(thinkingLevel == null ? {} : { thinkingLevel }) };
+  });
 }
 
 function decodeFeature(
@@ -345,31 +274,17 @@ export function decodeDelegateConfig(value: unknown): {
   warnings: string[];
 } {
   const root = objectValue(value, "config");
+  if (root.version !== 2) {
+    throw new TypeError("version must be 2; migrate existing delegate-workers configs manually");
+  }
+  if (Object.hasOwn(root, "profiles") || Object.hasOwn(root, "defaultProfile")) {
+    throw new TypeError("Global profiles and defaultProfile are not supported in version 2; configure tiers directly in modelSets");
+  }
+
   const warnings = Object.keys(root)
     .filter((field) => !ROOT_FIELDS.has(field))
     .map((field) => `unknown root field ignored: ${field}`);
-  const config: DelegateConfig = {};
-
-  if (root.version !== undefined) {
-    if (root.version !== 1) throw new TypeError("version must be 1");
-    config.version = 1;
-  }
-
-  if (root.defaultProfile !== undefined) {
-    if (
-      typeof root.defaultProfile !== "string" ||
-      !PROFILE_NAME_SET.has(root.defaultProfile)
-    ) {
-      throw new TypeError(
-        `defaultProfile must be one of: ${PROFILE_NAMES.join(", ")}`,
-      );
-    }
-    config.defaultProfile = root.defaultProfile as ProfileName;
-  }
-
-  if (root.profiles !== undefined) {
-    config.profiles = decodeProfiles(root.profiles, "profiles", warnings);
-  }
+  const config: DelegateConfig = { version: 2 };
 
   if (root.defaultModelSet !== undefined) {
     config.defaultModelSet = root.defaultModelSet === null
@@ -440,32 +355,11 @@ export function decodeDelegateConfig(value: unknown): {
   return { value: config, warnings };
 }
 
-function mergeProfiles(
-  target: Partial<Record<ProfileName, DelegateProfileConfig>>,
-  source: Partial<Record<ProfileName, DelegateProfileConfig>> | undefined,
-): void {
-  for (const profileName of PROFILE_NAMES) {
-    const profile = source?.[profileName];
-    if (!profile) continue;
-    const targetProfile = target[profileName] ??= {};
-    if (Object.hasOwn(profile, "model")) targetProfile.model = profile.model;
-    if (Object.hasOwn(profile, "thinkingLevel")) {
-      targetProfile.thinkingLevel = profile.thinkingLevel;
-    }
-  }
-}
-
 export function mergeDelegateConfigs(
   configs: Array<DelegateConfig | undefined>,
 ): ResolvedDelegateConfig {
   const merged: ResolvedDelegateConfig = {
-    version: 1,
-    defaultProfile: "balanced",
-    profiles: {
-      fast: {},
-      balanced: {},
-      deep: {},
-    },
+    version: 2,
     modelSets: {},
     parentModelRoutes: [],
     features: { ...DEFAULT_FEATURES },
@@ -474,13 +368,11 @@ export function mergeDelegateConfigs(
 
   for (const config of configs) {
     if (!config) continue;
-    if (config.defaultProfile) merged.defaultProfile = config.defaultProfile;
     Object.assign(merged.features, config.features);
     if (config.isolation) {
       Object.assign(merged.isolation, config.isolation);
       if (config.isolation.resetRemove) merged.isolation.resetRemove = [...config.isolation.resetRemove];
     }
-    mergeProfiles(merged.profiles, config.profiles);
 
     if (Object.hasOwn(config, "defaultModelSet")) {
       if (config.defaultModelSet === null) delete merged.defaultModelSet;
@@ -499,26 +391,10 @@ export function mergeDelegateConfigs(
         target = {};
         merged.modelSets[name] = target;
       }
-      if (modelSet.tiers !== undefined) {
-        target.tiers = modelSet.tiers.map((tier) => ({ ...tier }));
-      }
-      if (modelSet.profiles) {
-        target.profiles ??= {};
-        for (const profileName of PROFILE_NAMES) {
-          if (modelSet.profiles[profileName] !== undefined) {
-            delete target.profileTiers?.[profileName];
-          }
-        }
-        mergeProfiles(target.profiles, modelSet.profiles);
-      }
-      if (modelSet.profileTiers) {
-        target.profileTiers ??= {};
-        for (const profileName of PROFILE_NAMES) {
-          const tierId = modelSet.profileTiers[profileName];
-          if (tierId === undefined) continue;
-          delete target.profiles?.[profileName];
-          target.profileTiers[profileName] = tierId;
-        }
+      for (const name of TIER_NAMES) {
+        const tier = modelSet[name];
+        if (tier === null) delete target[name];
+        else if (tier !== undefined) target[name] = { ...target[name], ...tier };
       }
     }
 
@@ -547,16 +423,9 @@ export function mergeDelegateConfigs(
     }
   }
 
-  for (const [name, modelSet] of Object.entries(merged.modelSets)) {
-    for (const profileName of PROFILE_NAMES) {
-      const tierId = modelSet.profileTiers?.[profileName];
-      if (tierId === undefined) continue;
-      const tier = modelSet.tiers?.find((entry) => entry.id === tierId);
-      const label = `modelSets.${name}.profiles.${profileName}`;
-      if (!tier) throw new TypeError(`${label} references unknown tier: ${tierId}`);
-      if (tier.advisorOnly) {
-        throw new TypeError(`${label} references advisorOnly tier: ${tierId}`);
-      }
+  for (const [name, set] of Object.entries(merged.modelSets)) {
+    if (set.advisor && !set.advisor.model) {
+      throw new TypeError(`modelSets.${name}.advisor.model must be a provider/model string`);
     }
   }
 

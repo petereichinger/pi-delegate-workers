@@ -34,7 +34,8 @@ import {
   FEATURES_ENV,
   parseFeatureFlags,
   PROFILE_NAMES,
-  type DelegateProfileConfig,
+  TIER_NAMES,
+  type DelegateTierSettings,
   type FeatureFlags,
   type FeatureName,
   type DelegateTierConfig,
@@ -61,7 +62,7 @@ import { createWidgetRefresh, type WidgetRefresh } from "./widget-refresh.ts";
 import { openWorkerBrowser } from "./worker-browser.ts";
 import { formatWorkerWidgetLines, parseWorkerViews, workerView, workerViews, WorkerSessions, type WorkerView } from "./worker-display.ts";
 import { WorkerInbox, type WorkerEvent } from "./worker-inbox.ts";
-import { ADVISOR_TIERS_ENV, ADVISOR_TOOL, inheritedAdvisorTiers, registerAdvisor, routeWorkerTiers } from "./advisor.ts";
+import { ADVISOR_TIERS_ENV, ADVISOR_TOOL, inheritedAdvisorTiers, registerAdvisor, modelSetTiers } from "./advisor.ts";
 
 import type { PredecessorResult } from "./read-result.ts";
 import { READ_RESULT, roleTools, WORKER_ROLE_POLICY, WORKER_ROLES, type WorkerRole } from "./worker-roles.ts";
@@ -110,7 +111,7 @@ type ModelSetSource = "task" | "parent-model" | "default" | "none";
 type RoutedTask = {
   label?: string;
   replicas?: boolean;
-  alternate?: DelegateProfileConfig & { modelSet: string };
+  alternate?: DelegateTierSettings & { modelSet: string };
   arbitrationTiers?: DelegateTierConfig[];
   isolation?: Isolation;
   task: string;
@@ -121,7 +122,7 @@ type RoutedTask = {
   modelSet?: string;
   modelSetSource: ModelSetSource;
   model?: string | null;
-  thinkingLevel?: DelegateProfileConfig["thinkingLevel"];
+  thinkingLevel?: DelegateTierSettings["thinkingLevel"];
   advisorTiers?: DelegateTierConfig[];
   outputSchema?: OutputSchema;
   name?: string;
@@ -342,11 +343,14 @@ export function formatModelSetNotification(
 }
 
 export function resolveWorkerProfile(config: ResolvedDelegateConfig, modelSet: string | undefined, profile: ProfileName) {
-  const route = modelSet === undefined ? undefined : routeWorkerTiers(config, modelSet, profile);
-  const profileConfig = route?.tier === undefined
-    ? { ...config.profiles[profile], ...config.modelSets[modelSet ?? ""]?.profiles?.[profile] }
-    : { model: route.tier.model, thinkingLevel: route.tier.thinkingLevel ?? null };
-  return { profileConfig, higherTiers: route?.higherTiers ?? [] };
+  if (modelSet === undefined || !Object.hasOwn(config.modelSets, modelSet)) {
+    return { profileConfig: {}, higherTiers: [] };
+  }
+  const rank = TIER_NAMES.indexOf(profile);
+  return {
+    profileConfig: config.modelSets[modelSet]?.[profile] ?? {},
+    higherTiers: modelSetTiers(config, modelSet).filter(({ id }) => TIER_NAMES.indexOf(id) > rank),
+  };
 }
 
 export function routeTasks(
@@ -363,7 +367,10 @@ export function routeTasks(
     if (!Object.hasOwn(WORKER_ROLE_POLICY, role)) {
       throw new Error(`Each subagent task requires an explicit role: ${WORKER_ROLES.join(", ")}`);
     }
-    const profile = request.profile ?? config.defaultProfile;
+    const profile = request.profile ?? "balanced";
+    if (!(PROFILE_NAMES as readonly string[]).includes(profile)) {
+      throw new Error(`Invalid worker profile: ${profile}; use ${PROFILE_NAMES.join(", ")}`);
+    }
     const automatic = selectAutomaticModelSet(ctx.model, config);
     const override = request.modelSet?.trim() || undefined;
     const modelSet = override ?? automatic.modelSet;

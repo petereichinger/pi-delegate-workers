@@ -527,7 +527,7 @@ test("nested workers inherit coordinator identity, but depth-two workers cannot 
 test("worker launches pass only the worker's advisor tiers, even without nested delegation", () => {
   const previous = process.env[ADVISOR_TIERS_ENV];
   process.env[ADVISOR_TIERS_ENV] = "stale-tiers";
-  const advisorTiers = [{ id: "review", model: "test/advisor" }];
+  const advisorTiers = [{ id: "advisor" as const, model: "test/advisor" }];
   const launches: Array<{ args: string[]; env?: NodeJS.ProcessEnv }> = [];
   const options: Parameters<typeof createRpcWorker>[0] = {
     cwd: process.cwd(), tools: ["read"], coordinatorEndpoint: "endpoint",

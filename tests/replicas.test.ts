@@ -85,7 +85,7 @@ test("arbitrator prefers a distinct higher tier and validates its response", asy
     },
   } as unknown as ExtensionContext;
   const run = createArbitrator({ getThinkingLevel: () => "off" } as unknown as ExtensionAPI, ctx, [
-    { id: "same", model: "test/first" }, { id: "distinct", model: "test/third" },
+    { id: "deep", model: "test/first" }, { id: "advisor", model: "test/third" },
   ], ["test/first", "test/second"], abort.signal);
   const schema = { type: "object", properties: { evidence: { type: "string" } }, required: ["evidence"] };
   const withData = (id: string, verdict: string): ReviewResult => ({ ...review(id, verdict), data: { verdict, findings: [`finding ${id}`], data: { evidence: `proof ${id}` } } });

@@ -59,67 +59,60 @@ All files are optional. They are deeply merged in this order:
 
 `<agent-dir>` honors `PI_CODING_AGENT_DIR`. The repository config is shared by linked worktrees. The directory scope is the exact pi working directory; intermediate directories are not searched. Repository and directory configs are loaded only for trusted projects.
 
+Every config file must set `"version": 2`. For one model set, use:
+
 ```json
 {
-  "version": 1,
-  "defaultProfile": "balanced",
-  "profiles": {
-    "fast": {
-      "thinkingLevel": "low"
-    },
-    "balanced": {
-      "thinkingLevel": "medium"
-    },
-    "deep": {
-      "thinkingLevel": "high"
-    }
-  },
-  "defaultModelSet": "diverse",
+  "version": 2,
+  "defaultModelSet": "claude",
   "modelSets": {
     "claude": {
-      "tiers": [
-        { "id": "quick", "model": "anthropic/claude-haiku", "thinkingLevel": "low" },
-        { "id": "standard", "model": "anthropic/claude-sonnet", "thinkingLevel": "medium" },
-        { "id": "thorough", "model": "anthropic/claude-opus", "thinkingLevel": "high" },
-        { "id": "advisor", "model": "anthropic/claude-opus", "thinkingLevel": "max", "advisorOnly": true }
-      ],
-      "profiles": {
-        "fast": "quick",
-        "balanced": "standard",
-        "deep": "thorough"
-      }
-    },
-    "diverse": {
-      "profiles": {
-        "fast": { "model": "provider/astra" },
-        "balanced": { "model": "provider/sol" },
-        "deep": { "model": "provider/sol" }
-      }
+      "fast": { "model": "anthropic/claude-haiku", "thinkingLevel": "low" },
+      "balanced": { "model": "anthropic/claude-sonnet", "thinkingLevel": "medium" },
+      "deep": { "model": "anthropic/claude-opus", "thinkingLevel": "high" },
+      "advisor": { "model": "anthropic/claude-opus", "thinkingLevel": "max" }
     }
-  },
-  "parentModelRoutes": [
-    {
-      "models": ["anthropic/claude-*"],
-      "modelSet": "claude"
-    }
-  ]
+  }
 }
 ```
 
-Valid thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Models must use an exact `provider/model` identifier. Parent model routes use minimatch-compatible `provider/model` patterns and the first matching route wins. The extension resolves configured subagent models through pi's model registry and verifies model-specific thinking-level support before spawning workers.
+Tasks use the `fast`, `balanced`, or `deep` tier directly and default to `balanced`. The optional `advisor` tier is only for consultations. Escalation follows `fast → balanced → deep → advisor` regardless of JSON key order and skips higher tiers without a model.
 
-Model sets overlay the top-level profiles. `modelSets.<name>.tiers` is an ordered array from lowest to highest rank. Each tier has an `id` and exact `model`, with optional `thinkingLevel` and `advisorOnly`. An advisor-only tier is available for consultation, not as a subagent profile. Profile strings are aliases to tier IDs in that set; the `claude` example maps the three subagent profiles to tiers and reserves the last tier for advice. A tier alias uses the tier's model and thinking level, not the top-level profile. If the tier omits the thinking level, Pi uses its startup setting for a subagent and the provider default for a consultation.
-
-Legacy profile objects remain supported, including configurations without model sets. In the `diverse` example, model-set profile objects supply models while top-level profiles supply thinking levels. For a named legacy model set without explicit tiers, advisor tiers are inferred from explicitly resolved models in `fast`, `balanced`, `deep` order. In an explicitly tiered set, a profile that uses a legacy object instead of a tier alias has no known rank, so it cannot use subagent tier escalation.
+Models must use an exact `provider/model` identifier. Valid thinking levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The extension validates configured worker models and thinking levels before spawning workers. If a worker tier or one of its settings is absent, pi uses its startup setting for the missing value. The `advisor` tier requires a model and uses the provider default if it has no thinking level.
 
 For each task, model-set selection uses this precedence:
 
 1. The task's explicit `modelSet`
-2. The first `parentModelRoutes` match for the active parent model
+2. The first matching entry in `parentModelRoutes`, for example `{ "models": ["anthropic/claude-*"], "modelSet": "claude" }`. Patterns use minimatch syntax.
 3. `defaultModelSet`
-4. The top-level profile without a model set
+4. No model set: use pi's startup settings, without model-set advisor tiers.
 
-Switching the active parent model updates automatic routing immediately. A transient message shows the initial configured model set and any later effective set change; configurations that use only baseline profiles do not add a startup message or persistent status item.
+Switching the active parent model updates automatic routing immediately. A transient message shows the initial configured model set and any later effective set change.
+
+### Scope overrides
+
+A narrower scope can override individual tier settings, for example:
+
+```json
+{
+  "version": 2,
+  "modelSets": {
+    "claude": {
+      "balanced": { "thinkingLevel": "high" }
+    }
+  }
+}
+```
+
+Set a worker tier's `model` or `thinkingLevel` to `null` to clear the inherited setting. Set a tier or model set to `null` to remove it. Set `defaultModelSet` to `null` to clear the inherited default. A narrower `parentModelRoutes` array replaces the whole list; set it to `null` to clear all inherited routes.
+
+### Migrate from version 1
+
+Migrate each global, repository, and directory config manually. Version 1 and files without a version are rejected; changing the version number alone is not enough.
+
+1. For each model set, copy the effective model and thinking level into its direct `fast`, `balanced`, and `deep` entries. Resolve any former tier aliases and copy any settings the set inherited from global `profiles`. If you only had global profiles, create a named set for them and select it with `defaultModelSet`.
+2. Replace any consultation-only tier you want to keep with `advisor`, without `advisorOnly`. Remove the old `tiers` and `profiles` keys. Remove `defaultProfile`; tasks that need a different profile must request it explicitly.
+3. Keep any existing routes, features, and isolation settings, and set `"version": 2` in each file. If you saved an explicit `/advisor` selection that uses an old tier name, select its new name or run `/advisor auto`.
 
 ### Feature flags
 
@@ -127,6 +120,7 @@ The `features` object switches options on or off. Each value is a boolean, and t
 
 ```json
 {
+  "version": 2,
   "features": {
     "nesting": true,
     "advisor": true
@@ -144,33 +138,6 @@ The `features` object switches options on or off. Each value is a boolean, and t
 | `replicas` | `false` | A task cannot enable redundant reviews with `replicas`. |
 
 A disabled feature is absent for the model: its tool is not available, and the `/advisor` command refuses with a message. In the main session, the parameters of `delegate_tasks` are defined before the configuration is loaded, so a disabled task option can stay visible in the tool schema. The call is then rejected with the same message. A tool list (`PI_DELEGATE_TOOLS` or a task's `tools`) that names the tool of a disabled feature is rejected with a message that names the flag. The flags are loaded when the session starts and apply to the subagents of that session. The flags are a user setting; the parent agent cannot change them.
-
-A narrower scope can override one property while inheriting the rest:
-
-```json
-{
-  "profiles": {
-    "balanced": {
-      "thinkingLevel": "high"
-    }
-  }
-}
-```
-
-Set a profile property to `null` to clear an inherited value and use pi's startup default:
-
-```json
-{
-  "profiles": {
-    "fast": {
-      "model": null,
-      "thinkingLevel": null
-    }
-  }
-}
-```
-
-Named model sets are deeply merged across scopes. Arrays replace inherited arrays rather than merging their entries: a narrower scope replaces the complete `tiers` or `parentModelRoutes` list. Set a model-set entry to `null` to remove it, or set `defaultModelSet` to `null` to clear the inherited default. Set `parentModelRoutes` to `null` to clear all inherited routes.
 
 ## What to prompt
 
@@ -238,7 +205,7 @@ Every task requires an explicit `role`. The delegating agent chooses it based on
 
 A fork takes a snapshot of the calling agent's active conversation at submission, before the assistant message that called `delegate_tasks`. This keeps completed tool results but excludes that call and its siblings. The worker receives the conversation as projected by Pi, including any compaction summaries, not the parent's system prompt or extension state. Its private temporary session file is removed after the process closes. Fresh workers get no parent history. `sharedContext`, if set, goes to every worker regardless of role.
 
-The profile is optional and falls back to `defaultProfile`. Leave `modelSet` out to infer it from the active parent model. Empty or whitespace-only values also use automatic routing. A non-empty task model set overrides automatic routing only for that task; unknown names are rejected. Tasks must use the structured object format shown above.
+The profile is optional and defaults to `balanced`. Leave `modelSet` out to infer it from the active parent model. Empty or whitespace-only values also use automatic routing. A non-empty task model set overrides automatic routing only for that task; unknown names are rejected. Tasks must use the structured object format shown above.
 
 `timeoutMs` is optional per task and must be an integer from 1 to 2,147,483,647 milliseconds. It covers both the investigation and synthesis passes, starting when the subagent is launched, not while it waits in the queue. The deadline keeps running while the job is paused or waiting to resume. Without it, the task has no deadline. An expired task stops its worker process and reports `timed out` separately from cancellation and other errors; usage recorded before expiry is still included.
 

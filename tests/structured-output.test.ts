@@ -78,9 +78,7 @@ test("prompts request schema-conformant JSON and a targeted repair", () => {
 });
 
 const config = {
-  version: 1 as const,
-  defaultProfile: "balanced" as const,
-  profiles: { fast: {}, balanced: {}, deep: {} },
+  version: 2 as const,
   modelSets: {},
   parentModelRoutes: [],
   features: { ...DEFAULT_FEATURES },

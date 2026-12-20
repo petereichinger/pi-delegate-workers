@@ -4,12 +4,11 @@ import { getSupportedThinkingLevels, type Api, type Model } from "@earendil-work
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
-  decodeDelegateConfig,
+  decodeAdvisorTiers,
   delegateConfigLoader,
-  PROFILE_NAMES,
+  TIER_NAMES,
   THINKING_LEVELS,
   type DelegateTierConfig,
-  type ProfileName,
   type ResolvedDelegateConfig,
   type ThinkingLevel,
 } from "./config.ts";
@@ -26,29 +25,16 @@ type AdvisorTarget = { model: Model<Api>; thinkingLevel?: ThinkingLevel; tier?: 
 export function modelSetTiers(config: ResolvedDelegateConfig, name: string): DelegateTierConfig[] {
   const set = Object.hasOwn(config.modelSets, name) ? config.modelSets[name] : undefined;
   if (!set) return [];
-  if (set.tiers !== undefined) return set.tiers;
-  return PROFILE_NAMES.flatMap((profile) => {
-    const resolved = { ...config.profiles[profile], ...set.profiles?.[profile] };
-    return typeof resolved.model === "string"
-      ? [{ id: profile, model: resolved.model, thinkingLevel: resolved.thinkingLevel ?? undefined }]
+  return TIER_NAMES.flatMap((id) => {
+    const tier = set[id];
+    return tier?.model
+      ? [{ id, model: tier.model, ...(tier.thinkingLevel == null ? {} : { thinkingLevel: tier.thinkingLevel }) }]
       : [];
   });
 }
 
-export function routeWorkerTiers(config: ResolvedDelegateConfig, name: string, profile: ProfileName) {
-  const set = config.modelSets[name];
-  const tiers = modelSetTiers(config, name);
-  const tierId = set?.tiers === undefined ? profile : set.profileTiers?.[profile];
-  const index = tiers.findIndex(({ id }) => id === tierId);
-  return {
-    tier: set?.tiers !== undefined && index >= 0 ? tiers[index] : undefined,
-    higherTiers: index >= 0 ? tiers.slice(index + 1) : [],
-  };
-}
-
 export function inheritedAdvisorTiers(raw: string | undefined): DelegateTierConfig[] {
-  if (raw === undefined) return [];
-  return decodeDelegateConfig({ modelSets: { worker: { tiers: JSON.parse(raw) } } }).value.modelSets?.worker?.tiers ?? [];
+  return raw === undefined ? [] : decodeAdvisorTiers(JSON.parse(raw));
 }
 
 function parseAdvisorSetting(value: unknown): string {
